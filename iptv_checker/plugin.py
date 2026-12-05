@@ -8,6 +8,7 @@ import subprocess
 import json
 import os
 import re
+import shutil
 import stat
 import tempfile
 import csv
@@ -239,6 +240,15 @@ class PluginConfig:
     # How many seconds of video to decode. Also bounds how long a freeze can
     # be observed, so the freeze threshold is clamped against it.
     DEFAULT_BLACK_SAMPLE_SECONDS = 6
+    # Issue #33: the Docker image's paths. A setting left at one of these that
+    # does not exist is replaced by the binary found on PATH.
+    DEFAULT_FFPROBE_PATH = '/usr/local/bin/ffprobe'
+    DEFAULT_FFMPEG_PATH = '/usr/local/bin/ffmpeg'
+    TOOL_VERSION_TIMEOUT_SECONDS = 10
+    # Report-only stall check: a decode pass that received more than this many
+    # seconds less than the sample is reported as stalled. A full read was
+    # measured ending exactly at the sample length on ffmpeg 8.1.2.
+    STALL_MARGIN_SECONDS = 1.0
     # Minimum continuous still-picture run, in seconds, before a stream counts
     # as frozen. freezedetect only reports once this has elapsed.
     DEFAULT_FREEZE_MIN_SECONDS = 4
@@ -2767,6 +2777,18 @@ class Plugin:
         if settings.get("ffprobe_analysis_duration", 5) <= 0:
             problems.append("analysis duration must be > 0")
 
+        # Issue #33: say so when the binaries cannot be found or do not run.
+        # ffmpeg is needed only by the content detectors.
+        tools = [("ffprobe", "ffprobe_path", PluginConfig.DEFAULT_FFPROBE_PATH)]
+        if any(_as_bool(settings.get(k)) for k in ('black_screen_detection', 'frozen_video_detection',
+                                                     'silent_audio_detection', 'closed_caption_detection')):
+            tools.append(("ffmpeg", "ffmpeg_path", PluginConfig.DEFAULT_FFMPEG_PATH))
+        for name, key, default in tools:
+            path = self._resolve_tool_path(settings.get(key), name, default)
+            reason = self._tool_runs(path)
+            if reason:
+                problems.append(f"{name} {reason} at {self._fit(path, 60)}")
+
         scheduled_times_str = (settings.get("scheduled_times", "") or "").strip()
         if scheduled_times_str:
             scheduled_times = self._parse_scheduled_times(scheduled_times_str)
@@ -5253,6 +5275,73 @@ class Plugin:
             return False
         return None
 
+    @staticmethod
+    def _tool_is_executable(path):
+        return os.path.isfile(path) and os.access(path, os.X_OK)
+
+    @staticmethod
+    def _resolve_tool_path(configured, name, default):
+        # Issue #33. A path the operator typed is used as typed. A blank
+        # setting, or one left at the Docker default that does not exist on
+        # this install, is replaced by the binary found on PATH; with nothing
+        # on PATH the default is kept, so the error names the path tried.
+        value = (str(configured).strip() if configured is not None else '') or default
+        if value != default:
+            return value
+        if Plugin._tool_is_executable(default):
+            return default
+        return shutil.which(name) or default
+
+    @staticmethod
+    def _tool_runs(path):
+        # Validate Settings only: runs `<path> -version` locally (no stream,
+        # no provider). Returns None when it ran, else a short reason.
+        try:
+            result = subprocess.run([path, '-version'], capture_output=True, text=True,
+                                    timeout=PluginConfig.TOOL_VERSION_TIMEOUT_SECONDS)
+        except FileNotFoundError:
+            return 'not found'
+        except Exception as e:
+            return f'did not run ({type(e).__name__})'
+        if result.returncode != 0:
+            return f'did not run (exit {result.returncode})'
+        return None
+
+    @staticmethod
+    def _parse_progress_seconds(stdout):
+        # Seconds decoded, from the LAST out_time_us that ffmpeg -progress
+        # printed, or None when no value was printed. Measured on ffmpeg 8.1.2:
+        # a full read ends at the -t length with progress=end; an input that
+        # ends early ALSO exits 0 and ends at the shorter time; an input that
+        # stops sending repeats the same out_time_us until it is killed.
+        # Output from a killed process arrives as bytes (TimeoutExpired).
+        if not stdout:
+            return None
+        if isinstance(stdout, bytes):
+            stdout = stdout.decode('utf-8', 'replace')
+        found = None
+        for m in re.finditer(r'^out_time_us=(\d+)\s*$', stdout, re.MULTILINE):
+            try:
+                found = int(m.group(1)) / 1000000.0
+            except (ValueError, TypeError):
+                continue
+        return found
+
+    @staticmethod
+    def _stall_verdict(seconds_received, sample_seconds):
+        # Report-only. True when the decode pass received clearly less than
+        # the sample, False when it received the sample, None when nothing
+        # was measured. Never used to change a stream's status.
+        if seconds_received is None:
+            return None
+        try:
+            sample = float(sample_seconds)
+        except (TypeError, ValueError):
+            sample = float(PluginConfig.DEFAULT_BLACK_SAMPLE_SECONDS)
+        if not sample > 0:
+            sample = float(PluginConfig.DEFAULT_BLACK_SAMPLE_SECONDS)
+        return seconds_received < sample - PluginConfig.STALL_MARGIN_SECONDS
+
     def _analyze_stream_content(self, url, timeout, settings, logger,
                                 want_freeze=False, want_audio=False, want_captions=False):
         # ONE ffmpeg decode pass answering up to four questions: is the
@@ -5262,13 +5351,16 @@ class Plugin:
         # several detectors are enabled; verified against ffmpeg 8.1.2 that
         # blackdetect, freezedetect and volumedetect all report from one pass.
         #
-        # Returns {'black': ..., 'frozen': ..., 'audio_db': ..., 'captions': ...}.
+        # Returns {'black': ..., 'frozen': ..., 'audio_db': ..., 'captions': ...,
+        # 'seconds_received': ..., 'stalled': ...}.
         # Each verdict is True/False, or None meaning NOT MEASURED or NOT
         # DECIDABLE -- and None never authorizes an action, so the caller leaves
-        # the stream Alive. Never raises.
-        unknown = {'black': None, 'frozen': None, 'audio_db': None, 'captions': None}
+        # the stream Alive. 'stalled' is report-only. Never raises.
+        unknown = {'black': None, 'frozen': None, 'audio_db': None, 'captions': None,
+                   'seconds_received': None, 'stalled': None}
         s = settings or {}
-        ffmpeg_path = s.get('ffmpeg_path', '/usr/local/bin/ffmpeg')
+        ffmpeg_path = self._resolve_tool_path(s.get('ffmpeg_path'), 'ffmpeg',
+                                              PluginConfig.DEFAULT_FFMPEG_PATH)
         sample_seconds = s.get('black_screen_sample_seconds', PluginConfig.DEFAULT_BLACK_SAMPLE_SECONDS)
         min_black = s.get('black_screen_min_black_seconds', 3)
         ffmpeg_timeout = s.get('black_screen_ffmpeg_timeout', 20)
@@ -5303,6 +5395,9 @@ class Plugin:
         else:
             cmd.append('-an')
         cmd.extend(['-vf', ','.join(video_filters)])
+        # -progress writes out_time_us to stdout whatever the log level, which
+        # is how the report-only stall check knows how much was decoded.
+        cmd.extend(['-progress', 'pipe:1'])
         cmd.extend(['-f', 'null', '-'])
 
         try:
@@ -5312,9 +5407,13 @@ class Plugin:
         except FileNotFoundError:
             logger.warning(f"[Content Check] ffmpeg not found at {ffmpeg_path}; leaving stream Alive")
             return dict(unknown)
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as e:
             logger.warning(f"[Content Check] ffmpeg timed out after {ffmpeg_timeout}s; leaving stream Alive")
-            return dict(unknown)
+            verdicts = dict(unknown)
+            received = self._parse_progress_seconds(getattr(e, 'stdout', None))
+            verdicts['seconds_received'] = received
+            verdicts['stalled'] = self._stall_verdict(received, sample_seconds)
+            return verdicts
         except Exception as e:
             logger.warning(f"[Content Check] ffmpeg error ({e}); leaving stream Alive")
             return dict(unknown)
@@ -5343,6 +5442,10 @@ class Plugin:
             # A pass that failed part way did not examine the whole sample, so
             # it can prove presence but it cannot prove absence.
             verdicts['captions'] = None if captions is False and not clean_exit else captions
+
+        received = self._parse_progress_seconds(result.stdout)
+        verdicts['seconds_received'] = received
+        verdicts['stalled'] = self._stall_verdict(received, sample_seconds)
 
         return verdicts
 
@@ -5421,7 +5524,8 @@ class Plugin:
         ffprobe_flags = [flag.strip() for flag in ffprobe_flags_str.split(',') if flag.strip()]
 
         # Get ffprobe path from settings
-        ffprobe_path = settings.get('ffprobe_path', '/usr/local/bin/ffprobe') if settings else '/usr/local/bin/ffprobe'
+        ffprobe_path = self._resolve_tool_path((settings or {}).get('ffprobe_path'), 'ffprobe',
+                                               PluginConfig.DEFAULT_FFPROBE_PATH)
 
         # Build base command with both network timeout and probe duration
         # -timeout: network I/O timeout (for dead streams)
@@ -5662,6 +5766,16 @@ class Plugin:
                                 elif verdicts['captions'] is False:
                                     ffprobe_extra_data['has_captions'] = 'No'
 
+                            # Report-only: a stream that stops sending part way
+                            # through the sample is recorded, never marked Dead.
+                            if verdicts.get('stalled') is not None:
+                                received = verdicts['seconds_received']
+                                ffprobe_extra_data['content_seconds_received'] = round(received, 3)
+                                ffprobe_extra_data['stalled'] = 'Yes' if verdicts['stalled'] else 'No'
+                                if verdicts['stalled']:
+                                    logger.info(f"! '{channel_name}' STALLED (report only) - "
+                                                f"received {received:.1f}s of the content sample")
+
                             def _dead(error_type, message):
                                 dead_return = dict(default_return)
                                 dead_return['dispatcharr_metadata'] = {k: None for k in default_return['dispatcharr_metadata']}
@@ -5771,6 +5885,12 @@ class Plugin:
             except subprocess.TimeoutExpired:
                 last_error = f'Connection timeout after {total_timeout} seconds'
                 last_error_type = 'Timeout'
+            except FileNotFoundError:
+                # Issue #33: the binary is missing, which says nothing about
+                # the stream. Retrying cannot help.
+                last_error = f'ffprobe not found at {ffprobe_path}; set FFprobe Path'
+                last_error_type = 'FFprobe Not Found'
+                break
             except Exception as e:
                 last_error = str(e)
                 last_error_type = 'Other'
@@ -5794,6 +5914,16 @@ class Plugin:
             # A Skipped stream was not judged, so write no stats: 0x0 would read as dead to other plugins.
             default_return['dispatcharr_metadata'] = {}
             default_return['error_type'] = 'Rate Limited'
+            return default_return
+
+        # Issue #33: a missing ffprobe binary is a local setup fault, not a
+        # verdict on the stream. Skipped keeps rename, move and delete away.
+        if last_error_type == 'FFprobe Not Found':
+            logger.warning(f"⤼ '{channel_name}' SKIPPED - {masked_error}")
+            default_return['status'] = 'Skipped'
+            default_return['error'] = masked_error
+            default_return['dispatcharr_metadata'] = {}
+            default_return['error_type'] = 'FFprobe Not Found'
             return default_return
 
         # Audio-only streams (e.g. radio stations) return "No video stream found"

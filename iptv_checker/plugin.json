@@ -128,7 +128,7 @@
       "label": "\u2b1b Blank-Screen Sample (seconds)",
       "type": "number",
       "default": 6,
-      "help_text": "How many seconds of video to decode when testing for a blank screen. Longer = more reliable but slower. Default: 6"
+      "help_text": "How many seconds of video to decode when testing for a blank screen. Longer = more reliable but slower. Default: 6. The same decode records how many seconds actually arrived, in the ffprobe_content_seconds_received and ffprobe_stalled columns of the results CSV. A stream that stops sending part way through the sample reads Yes in ffprobe_stalled and stays Alive (report only). A longer sample catches a stream that stops later."
     },
     {
       "id": "black_screen_min_black_seconds",
@@ -495,7 +495,7 @@
       "type": "string",
       "default": "/usr/local/bin/ffprobe",
       "placeholder": "/usr/local/bin/ffprobe",
-      "help_text": "Full path to the ffprobe executable. Default: /usr/local/bin/ffprobe (Dispatcharr's default location)"
+      "help_text": "Full path to the ffprobe executable. Default: /usr/local/bin/ffprobe (the Dispatcharr Docker image). If the default does not exist on this install, the ffprobe found on the system PATH is used instead, for example /usr/bin/ffprobe. A path typed here is used as typed. Validate Settings reports when ffprobe cannot be found or does not run."
     },
     {
       "id": "ffmpeg_path",
@@ -503,7 +503,7 @@
       "type": "string",
       "default": "/usr/local/bin/ffmpeg",
       "placeholder": "/usr/local/bin/ffmpeg",
-      "help_text": "Full path to the ffmpeg executable, used for blank-screen detection. Default: /usr/local/bin/ffmpeg (Dispatcharr's default location)"
+      "help_text": "Full path to the ffmpeg executable, used by the blank-screen, frozen-video, silent-audio and closed-caption checks. Default: /usr/local/bin/ffmpeg (the Dispatcharr Docker image). If the default does not exist on this install, the ffmpeg found on the system PATH is used instead. A path typed here is used as typed."
     },
     {
       "id": "share_usage_counts",

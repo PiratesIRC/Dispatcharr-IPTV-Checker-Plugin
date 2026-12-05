@@ -48,6 +48,8 @@ def _run(plugin, pmod, monkeypatch, quiet_logger, settings, n=695):
     # _get_latest_version calls GitHub over the network; stub it.
     monkeypatch.setattr(plugin, "_get_latest_version",
                         lambda *a, **k: ("1.26.2171124", "Up to date"))
+    # Issue #33 added a local `ffprobe -version` check; this machine may have no ffprobe.
+    monkeypatch.setattr(pmod.Plugin, "_tool_runs", staticmethod(lambda path: None))
     return plugin.validate_settings_action(settings, quiet_logger)
 
 
