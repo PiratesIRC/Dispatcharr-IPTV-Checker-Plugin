@@ -69,7 +69,7 @@ class _Completed:
 
 
 def _check(plugin, logger, settings=None, retries=0, skip_retries=True):
-    stream = {"stream_url": "http://user:pw@x.invalid/live/1.ts", "channel_name": "T", "stream_id": 7}
+    stream = {"stream_url": "http://x.invalid/live/someuser/somepass/7.ts", "channel_name": "T", "stream_id": 7}
     merged = {"probe_timeout": 1, "ffprobe_analysis_duration": 1}
     merged.update(settings or {})
     return plugin.check_stream(stream, 1, retries, logger, skip_retries=skip_retries, settings=merged)
@@ -123,7 +123,7 @@ def test_the_error_never_carries_the_stream_url(plugin, pmod, monkeypatch, quiet
     monkeypatch.setattr(pmod.subprocess, "run", _run)
     r = _check(plugin, quiet_logger)
     assert "x.invalid" not in r["error"]
-    assert "pw" not in r["error"]
+    assert "somepass" not in r["error"]
 
 
 def test_another_os_error_is_still_dead_other(plugin, pmod, monkeypatch, quiet_logger):
