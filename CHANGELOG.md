@@ -2,6 +2,18 @@
 
 Newest first. Versions are calver Major.YY.DDDHHMM (UTC).
 
+## 1.26.3391240 (2026-12-05)
+
+### Fixed
+
+- **IPTV Checker finds ffprobe and ffmpeg on installs that are not the Docker image** (#33). When the FFprobe Path or FFmpeg Path setting is left at the Docker default and that file does not exist, the copy found on the system PATH is used instead, for example `/usr/bin/ffprobe`. A path typed into the setting is still used as typed.
+- **A missing ffprobe no longer marks every stream Dead.** Each stream is now Skipped with the error type `FFprobe Not Found` and a message naming the path that was tried, so rename, move and delete actions leave the channels alone. The check is not retried, because retrying cannot find the file.
+- **Validate Settings reports a missing or broken ffprobe.** It runs `ffprobe -version` on this machine and names the path when ffprobe cannot be found or does not run. It checks ffmpeg the same way when a blank-screen, frozen-video, silent-audio or closed-caption check is on.
+
+### Added
+
+- **The results CSV records how much of each stream the content check received (report only).** The decode used by the blank-screen, frozen-video, silent-audio and closed-caption checks now records the seconds that actually arrived, in the new columns `ffprobe_content_seconds_received` and `ffprobe_stalled`. A stream that stops sending part way through the sample reads `Yes` in `ffprobe_stalled` and stays Alive. To catch a stream that stops after several seconds, raise Blank-Screen Sample (seconds) past that point and raise Blank-Screen ffmpeg Timeout (seconds) to leave room for it, for example 15 and 30.
+
 ## 1.26.3302104 (2026-11-26)
 
 ### Fixed
