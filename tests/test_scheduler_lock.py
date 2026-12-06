@@ -138,6 +138,60 @@ def test_concurrent_reclaim_of_dead_pid_same_token(plugin, pmod, monkeypatch, tm
         assert len(winners) == 1, f"round {round_no}: expected one owner, got {winners}"
 
 
+def test_guard_left_by_dead_process_in_same_container_is_cleared(plugin, pmod, monkeypatch, tmp_path):
+    """Measured 2026-12-05: a process (PID 334) died while it held the reclaim guard,
+    27 seconds after the container started. The guard carried the CURRENT token, and
+    the old code cleared a guard only on a token mismatch, so every process retried
+    eight times, gave up for its whole life, and the 23:00 cron never fired."""
+    lock_file = _install_patches(plugin, pmod, monkeypatch, tmp_path)
+    with open(lock_file, "w") as f:
+        f.write("368\noldboot:100")  # previous-container owner record
+    with open(lock_file + ".reclaim", "w") as f:
+        f.write("334\nnewboot:200")  # current token, writer is dead
+
+    def fake_kill(pid, sig):
+        if pid == 334:
+            raise ProcessLookupError()
+        return None
+
+    monkeypatch.setattr(pmod.os, "kill", fake_kill)
+    _install_patches.tl.pid = 4242
+    assert plugin._acquire_scheduler_lock() is True
+    with open(lock_file) as f:
+        assert f.read().splitlines() == ["4242", "newboot:200"]
+    assert not os.path.exists(lock_file + ".reclaim")
+
+
+def test_guard_held_by_live_process_is_respected(plugin, pmod, monkeypatch, tmp_path):
+    """A fresh guard whose writer is alive belongs to a reclaim in progress: never clear it."""
+    lock_file = _install_patches(plugin, pmod, monkeypatch, tmp_path)
+    with open(lock_file, "w") as f:
+        f.write("368\noldboot:100")
+    with open(lock_file + ".reclaim", "w") as f:
+        f.write("777\nnewboot:200")  # current token, writer "alive" (os.kill no-op)
+    _install_patches.tl.pid = 4242
+    assert plugin._acquire_scheduler_lock() is False
+    assert os.path.exists(lock_file + ".reclaim")
+
+
+def test_old_guard_is_cleared_even_when_its_pid_was_reused(plugin, pmod, monkeypatch, tmp_path):
+    """A reclaim holds the guard for milliseconds. A guard older than the limit is debris
+    even when its PID now names a live, unrelated process, and so is an empty guard
+    whose writer died between creating and writing it."""
+    lock_file = _install_patches(plugin, pmod, monkeypatch, tmp_path)
+    old = pmod.time.time() - pmod.PluginConfig.RECLAIM_GUARD_STALE_SECONDS - 5
+    for body in ("777\nnewboot:200", ""):
+        with open(lock_file, "w") as f:
+            f.write("368\noldboot:100")
+        guard = lock_file + ".reclaim"
+        with open(guard, "w") as f:
+            f.write(body)
+        os.utime(guard, (old, old))
+        _install_patches.tl.pid = 4242
+        assert plugin._acquire_scheduler_lock() is True, f"guard body {body!r} was not cleared"
+        assert not os.path.exists(guard)
+
+
 def _record_open_modes(pmod, monkeypatch):
     """Record (path, mode) for every os.open the election performs.
 

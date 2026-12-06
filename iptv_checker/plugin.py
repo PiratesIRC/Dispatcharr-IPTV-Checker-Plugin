@@ -173,6 +173,8 @@ class PluginConfig:
     STREAM_COUNT_LEDGER_FILE = "/data/iptv_checker_stream_counts.jsonl"
     CHANNEL_STATE_FILE = "/data/iptv_checker_channel_state.json"
     SCHEDULER_LOCK_FILE = "/data/iptv_checker_scheduler.pid"
+    # A reclaim holds its guard file for milliseconds; an older guard has no live reclaim behind it.
+    RECLAIM_GUARD_STALE_SECONDS = 60
     SCHEDULER_RELOAD_FLAG = "/data/iptv_checker_scheduler_reload.flag"
     # One file per (cron expression, minute) actually fired. Survives a module
     # re-import, which is what defeated every in-memory guard on 2026-08-07.
@@ -754,10 +756,9 @@ class Plugin:
         try:
             gfd = os.open(guard, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         except FileExistsError:
-            # Another reclaimer holds the guard. If it was left by a previous
-            # container, clear it; otherwise back off and let it finish.
-            _gp, g_token, g_read = self._read_scheduler_lock(guard)
-            if g_read and my_token and g_token and g_token != my_token:
+            # Another reclaimer holds the guard. If nothing can be behind it any
+            # more, clear it; otherwise back off and let it finish.
+            if self._reclaim_guard_is_debris(guard, my_token):
                 try:
                     os.unlink(guard)
                 except OSError:
@@ -800,6 +801,32 @@ class Plugin:
                 os.unlink(guard)
             except OSError:
                 pass
+
+    def _reclaim_guard_is_debris(self, guard, my_token):
+        """True when a leftover reclaim guard cannot belong to a reclaim in progress.
+
+        Clearing only a previous container's guard was not enough: on 2026-12-05
+        PID 334 died holding a guard stamped with the CURRENT token, every process
+        retried, gave up for its whole life, and the scheduled check never fired.
+        A guard is debris when it came from a previous container, when its writer
+        is dead, or when it is older than RECLAIM_GUARD_STALE_SECONDS (covers an
+        empty guard whose writer died before writing, and a reused PID).
+        """
+        g_pid, g_token, g_read = self._read_scheduler_lock(guard)
+        if g_read and my_token and g_token and g_token != my_token:
+            return True
+        if g_read and g_pid:
+            try:
+                os.kill(g_pid, 0)
+            except ProcessLookupError:
+                return True
+            except OSError:
+                pass
+        try:
+            age = time.time() - os.path.getmtime(guard)
+        except OSError:
+            return False
+        return age > PluginConfig.RECLAIM_GUARD_STALE_SECONDS
 
     @staticmethod
     def _cmdline_is_ineligible_scheduler_host(cmdline):
@@ -942,6 +969,8 @@ class Plugin:
                 LOGGER.info(f"Scheduler lock acquired by PID {my_pid}.")
                 return True
 
+        LOGGER.warning(f"Scheduler election at {lock_path} gave up after 8 attempts in PID {my_pid}; "
+                       "this process will not host the scheduler until the plugin is reloaded.")
         return False
 
     def _owns_scheduler_lock(self):
