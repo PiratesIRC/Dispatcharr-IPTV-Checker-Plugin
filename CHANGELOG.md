@@ -2,6 +2,13 @@
 
 Newest first. Versions are calver Major.YY.DDDHHMM (UTC).
 
+## 1.26.3401200 (2026-12-06)
+
+### Fixed
+
+- **Scheduled checks no longer stop after a container restart when a process dies during startup.** The scheduler picks one Dispatcharr process to run it, using a short-lived guard file while that process takes over. If a process died while holding the guard, every other process gave up and no scheduled check ran until the next restart or plugin reload. A guard is now cleared when the process that wrote it is no longer running, or when it is older than 60 seconds.
+- **A process that cannot take over the scheduler now logs a warning** saying it will not run scheduled checks until the plugin is reloaded. Before, this failure left nothing in the log.
+
 ## 1.26.3391240 (2026-12-05)
 
 ### Fixed

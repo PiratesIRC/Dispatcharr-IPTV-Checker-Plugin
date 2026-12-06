@@ -572,7 +572,7 @@ class Plugin:
     
     # Explicitly set the plugin key
     key = "iptv_checker"
-    version = "1.26.3391240"
+    version = "1.26.3401200"
 
     # Fields and actions are defined in plugin.json (single source of truth)
     def __init__(self):
