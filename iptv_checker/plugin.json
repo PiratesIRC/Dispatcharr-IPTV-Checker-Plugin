@@ -556,6 +556,7 @@
     },
     {
       "id": "check_streams",
+      "async": true,
       "label": "\u25b6\ufe0f Start Stream Check",
       "description": "Start checking stream status and quality for all loaded channels.",
       "button_variant": "filled",

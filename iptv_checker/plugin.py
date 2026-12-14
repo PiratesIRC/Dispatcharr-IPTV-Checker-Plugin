@@ -15,6 +15,7 @@ import csv
 import fnmatch
 import hashlib
 import time
+import uuid
 import threading
 import urllib.request
 import urllib.error
@@ -193,6 +194,8 @@ class PluginConfig:
     # this is deliberately far above the cadence: clearing a live run is worse
     # than leaving a dead file for another few minutes.
     PROGRESS_STALE_AFTER_SECONDS = 900
+    # How often a running check looks for a cancel request from another process.
+    CANCEL_POLL_SECONDS = 2
     SCHEDULER_CHECK_INTERVAL = 30  # Check every 30 seconds
     # Beyond this many clock times a description would be longer than the
     # interface message can show, so the expression is shown as written instead.
@@ -545,6 +548,32 @@ def _container_boot_token():
         pass
     _CONTAINER_BOOT_TOKEN = f"{boot_id}:{pid1_start}" if (boot_id or pid1_start) else ""
     return _CONTAINER_BOOT_TOKEN
+
+
+def _process_start_ticks(pid):
+    """Field 22 of /proc/<pid>/stat (start time), or None when there is no such process or no /proc.
+
+    With the pid it names one process: a pid alone is reused after its process ends.
+    """
+    try:
+        with open(f'/proc/{int(pid)}/stat', 'r') as f:
+            stat = f.read()
+        return stat[stat.rfind(')') + 1:].split()[19]
+    except (OSError, ValueError, TypeError, IndexError):
+        return None
+
+
+def _in_plugin_task():
+    """True when Dispatcharr 0.34 or later is running this action as a Celery task.
+
+    Dispatcharr 0.33 runs the action inside a web request, where waiting for a check would hold
+    the request open, so anything but a certain yes is False.
+    """
+    try:
+        from celery import current_task
+        return bool(current_task) and current_task.name == "apps.plugins.tasks.run_plugin_action"
+    except Exception:
+        return False
 
 
 def _writable_dir(preferred, fallback):
@@ -1071,14 +1100,16 @@ class Plugin:
                     quiet_for = time.time() - os.path.getmtime(path)
                 except OSError:
                     quiet_for = 0
-                if quiet_for < PluginConfig.PROGRESS_STALE_AFTER_SECONDS:
+                gone = self._progress_writer_is_gone(data)
+                if not gone and quiet_for < PluginConfig.PROGRESS_STALE_AFTER_SECONDS:
                     LOGGER.debug(
                         f"{LOG_PREFIX} progress.json says running "
                         f"({data.get('current', 0)}/{data.get('total', 0)}) and was written "
                         f"{int(quiet_for)}s ago by this container; leaving a live check alone."
                     )
                     return
-                reason = (f"nothing has written it for {int(quiet_for)}s, so its worker is gone")
+                reason = ("the process running the check has ended" if gone else
+                          f"nothing has written it for {int(quiet_for)}s, so its worker is gone")
             else:
                 reason = "it was written by a previous container"
 
@@ -1417,9 +1448,15 @@ class Plugin:
         """Atomically check if a thread is running and start a new one.
         Returns True if started, False if another operation is running."""
         def _run_then_report(*call_args):
+            finished = threading.Event()
+            started = (getattr(self, 'check_progress', None) or {}).get('start_time')
+            if started:
+                threading.Thread(target=self._watch_for_cancel, args=(started, finished),
+                                 daemon=True, name="iptv-checker-cancel-watch").start()
             try:
                 target(*call_args)
             finally:
+                finished.set()
                 self._report_usage(None, LOGGER)
 
         with self._thread_lock:
@@ -1464,9 +1501,156 @@ class Plugin:
         """
         try:
             self.check_progress['boot_token'] = _container_boot_token()
+            self.check_progress['worker_pid'] = os.getpid()
+            self.check_progress['worker_start'] = _process_start_ticks(os.getpid())
         except Exception:
             pass
         self._save_progress_file(self.check_progress)
+
+    def _cancel_request_file(self):
+        return os.path.splitext(self.results_file)[0] + "_cancel.json"
+
+    def _watch_for_cancel(self, started, finished):
+        """Stop this process's check when another process asks for it.
+
+        Cancel can land in any Dispatcharr process, and a threading.Event reaches only its own. The
+        request names the check by its start time, so an old request cannot stop a later check.
+        """
+        while not finished.wait(PluginConfig.CANCEL_POLL_SECONDS):
+            path = self._cancel_request_file()
+            if not os.path.exists(path):
+                continue
+            request = self._load_json_file(path)
+            if isinstance(request, dict) and request.get('start_time') == started:
+                LOGGER.info("Stream check cancelled from another process.")
+                self._stop_event.set()
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+                return
+
+    def _progress_writer_is_alive(self, data):
+        """True only when the process that wrote this progress record is proven to be running."""
+        token = _container_boot_token()
+        start = data.get('worker_start')
+        return bool(token and start and data.get('boot_token') == token
+                    and _process_start_ticks(data.get('worker_pid')) == start)
+
+    def _progress_writer_is_gone(self, data):
+        """True only when the process that wrote this progress record is proven to have ended.
+
+        A manual check runs in a thread of a Celery worker process. Celery replaces a worker that
+        went over its memory limit once its current task returns, and it does not know about the
+        thread, so the check ends with no exception and no log line. Another container's pids mean
+        nothing here, and a record or a system without start times proves nothing: both are False.
+        """
+        token = _container_boot_token()
+        start = data.get('worker_start')
+        if not token or data.get('boot_token') != token or not start:
+            return False
+        if _process_start_ticks(os.getpid()) is None:
+            return False
+        return _process_start_ticks(data.get('worker_pid')) != start
+
+    # ---------------- Rows of a check that has not finished ----------------
+    # One JSON object per line: a header, then a line per checked stream. They are kept apart from
+    # results.json on purpose. Rename, move and delete read results.json, and a channel of which
+    # only some streams were probed must not be judged.
+
+    def _partial_results_file(self):
+        return os.path.splitext(self.results_file)[0] + "_partial.jsonl"
+
+    def _start_partial_results(self, total):
+        """Begin a new partial file and return its run id."""
+        run = uuid.uuid4().hex
+        try:
+            self._save_json_file(self._partial_results_file(), {"run": run, "total": total})
+        except Exception as e:
+            LOGGER.warning(f"Could not start the partial results file: {e}")
+        return run
+
+    def _add_partial_result(self, run, row):
+        """Append one checked stream. Never raises: the check matters more than this copy of it.
+
+        The newline goes first, so a line cut short by a killed process does not damage the next.
+        """
+        if row.get('error_type') == 'Cancelled':
+            return  # never probed
+        try:
+            line = "\n" + json.dumps({"run": run, "row": row}, default=str)
+            fd = os.open(self._partial_results_file(), os.O_WRONLY | os.O_APPEND)
+            with os.fdopen(fd, 'a') as f:
+                f.write(line)
+        except Exception as e:
+            LOGGER.debug(f"{LOG_PREFIX} Could not add to the partial results file: {e}")
+
+    def _save_final_results(self, run, results, logger):
+        """Publish a check's results, unless the check was cancelled.
+
+        A cancelled check keeps only its partial rows. Rename, move and delete read results_file,
+        and a channel whose backup stream was never reached would look dead to them. A window that
+        closed part way does not set the stop event and is saved as usual.
+        """
+        if self._stop_event.is_set():
+            logger.info(f"Stream check was cancelled after {len(results)} streams; "
+                        "keeping the results of the last finished check.")
+        elif self._save_json_file(self.results_file, results, indent=2):
+            self._clear_partial_results(run)
+
+    def _clear_partial_results(self, run):
+        """Remove the partial file, unless another check has started a new one since."""
+        try:
+            path = self._partial_results_file()
+            with open(path, 'r') as f:
+                if json.loads(f.readline()).get("run") != run:
+                    return
+            os.remove(path)
+        except (OSError, ValueError, AttributeError):
+            pass
+
+    def _load_partial_results(self):
+        """{'total': n, 'rows': [...]} from the partial file, or None. A retried stream keeps its last row."""
+        try:
+            with open(self._partial_results_file(), 'r') as f:
+                header = json.loads(f.readline())
+                rows = {}
+                for line in f:
+                    try:
+                        entry = json.loads(line)
+                        if entry["run"] == header["run"]:
+                            row = entry["row"]
+                            rows[(row.get("channel_id"), row.get("stream_id"))] = row
+                    except (ValueError, KeyError, TypeError, AttributeError):
+                        continue
+            return {"total": header["total"], "rows": list(rows.values())}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return None
+
+    def _interrupted_check(self):
+        """The partial results when the newest check ended before its last stream, else None."""
+        try:
+            partial_mtime = os.path.getmtime(self._partial_results_file())
+        except OSError:
+            return None
+        finished = self._results_file_mtime()
+        if finished is not None and finished > partial_mtime:
+            return None
+        progress = self._load_progress()
+        if (progress.get('status') == 'running' and not self._progress_file_is_stale()
+                and not self._progress_writer_is_gone(progress)):
+            return None
+        return self._load_partial_results()
+
+    def _results_to_show(self):
+        """(rows, note) for the read-only views: an interrupted check when it is the newest one.
+
+        Never use this for an action that changes channels; those read results_file.
+        """
+        partial = self._interrupted_check()
+        if partial and partial["rows"]:
+            return partial["rows"], f"{len(partial['rows'])} of {partial['total']} streams"
+        return self._load_json_file(self.results_file), None
 
     def _save_progress_file(self, data, indent=None):
         """Write the progress file, and while the rollout keeps it, the same bytes at the old /data path.
@@ -1499,7 +1683,7 @@ class Plugin:
 
         tempfile.mkstemp gives each save its own temp name, created owner-only (0o600 on POSIX), so
         two saves of one file cannot remove or replace each other's temp file. A failed save removes
-        its temp file and logs an ERROR.
+        its temp file, logs an ERROR and returns False.
         """
         tmp_path = None
         fd = None
@@ -1514,6 +1698,7 @@ class Plugin:
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp_path, filepath)
+            return True
         except Exception as e:
             LOGGER.error(f"Failed to save JSON file {filepath}: {e}")
             if fd is not None:
@@ -1526,6 +1711,7 @@ class Plugin:
                     os.remove(tmp_path)
                 except OSError:
                     pass
+            return False
 
     def _remove_old_temp_files(self):
         """Remove this plugin's own leftover temp files from a crashed save.
@@ -1535,7 +1721,8 @@ class Plugin:
         state files, in their own directories, with exactly that pattern, and only when older than
         LEFTOVER_TEMP_AGE_SECONDS, so a save in progress is never touched.
         """
-        state_paths = [self.progress_file, self.results_file, self.loaded_channels_file,
+        state_paths = [self.progress_file, self.results_file, self._partial_results_file(),
+                       self.loaded_channels_file,
                        self.pending_resume_file, self.channel_state_file]
         old_progress = _rollout_old_path("PROGRESS_FILE")
         if old_progress:
@@ -2357,7 +2544,10 @@ class Plugin:
             # that still holds the PREVIOUS run, re-applying that run's verdicts at an
             # arbitrary later time and potentially deleting a channel that has since
             # recovered.
-            if not self._post_scan_phases_should_run(
+            # A cancelled check writes no results file, but its partial rows are still exported
+            # below; the stop-event check after the export then ends the session.
+            cancelled = self._stop_event.is_set() and self._interrupted_check()
+            if not cancelled and not self._post_scan_phases_should_run(
                     results_mtime_before, self._results_file_mtime()):
                 scan_unfinished = True
                 LOGGER.warning(
@@ -2901,8 +3091,25 @@ class Plugin:
         # Reload progress from file to get latest state
         self.check_progress = self._load_progress()
 
+        if (self.check_progress['status'] == 'running'
+                and self._progress_writer_is_gone(self.check_progress)):
+            self._normalize_stale_progress()
+            self.check_progress = self._load_progress()
+
         if self.check_progress['status'] != 'running':
             return {"status": "ok", "message": "No stream check is currently running."}
+
+        thread = getattr(self, '_thread', None)
+        if not (thread and thread.is_alive()):
+            # The check is in another process. That process reads this request, stops, saves what
+            # it has and writes idle itself.
+            self._save_json_file(self._cancel_request_file(),
+                                 {"start_time": self.check_progress.get('start_time')})
+            if self._progress_writer_is_alive(self.check_progress):
+                logger.info("Cancel requested for the stream check in another process.")
+                return {"status": "ok", "message": (
+                    "Cancel requested. Streams being checked now finish first. "
+                    "Use View Status to see when the check has stopped.")}
 
         # Signal the background thread to stop
         self._stop_event.set()
@@ -2951,6 +3158,10 @@ class Plugin:
         if self.load_progress.get('status') == 'loading':
             return self.view_progress_action(settings, logger)
         self.check_progress = self._load_progress()
+        if (self.check_progress.get('status') == 'running'
+                and self._progress_writer_is_gone(self.check_progress)):
+            self._normalize_stale_progress()
+            self.check_progress = self._load_progress()
         if self.check_progress.get('status') != 'running':
             return self._last_results_message()
         progress = self.view_progress_action(settings, logger)["message"]
@@ -2981,6 +3192,15 @@ class Plugin:
 
     def _last_results_message(self):
         """Summary of the saved results, whether or not a check is running."""
+        partial = self._interrupted_check()
+        if partial:
+            rows = partial["rows"]
+            counts = ", ".join(f"{name}: {sum(1 for r in rows if r.get('status') == name)}"
+                               for name in ("Alive", "Dead", "Skipped"))
+            return {"status": "ok", "message": (
+                f"⚠️ The last check stopped early, after {len(rows)} of {partial['total']} streams. "
+                f"{counts}. Use Start Stream Check to run it again. "
+                "Rename, move and delete ignore an unfinished check.")}
         results = self._load_json_file(self.results_file)
         if results is None:
             return {"status": "ok", "message": "No results available yet.\n\nUse '▶️ Start Stream Check' to begin checking streams."}
@@ -3374,6 +3594,12 @@ class Plugin:
         if not all_streams:
             return {"status": "error", "message": "The loaded groups contain no streams to check."}
 
+        scheduled = bool((context or {}).get('scheduled'))
+        if not scheduled:
+            running = self._load_progress()
+            if running.get('status') == 'running' and self._progress_writer_is_alive(running):
+                return {"status": "ok", "message": "A stream check is already running. Use View Status to monitor."}
+
         # Set status to running before starting thread
         self.check_progress = {"current": 0, "total": len(all_streams), "status": "running", "start_time": time.time()}
         self._save_progress()
@@ -3390,7 +3616,40 @@ class Plugin:
         mode_info = f"parallel mode with {parallel_workers} workers" if parallel_enabled else "sequential mode"
         estimated_total_time = max(1, int(self._estimate_check_seconds(len(all_streams), settings) / 60))
 
-        return {"status": "ok", "message": f"Stream check started for {len(all_streams)} streams. Estimated time: ~{estimated_total_time} min ({mode_info}). Use View Status to monitor.", "background": True}
+        message = f"Stream check started for {len(all_streams)} streams. Estimated time: ~{estimated_total_time} min ({mode_info}). Use View Status to monitor."
+        if not scheduled and _in_plugin_task():
+            message = self._wait_for_check(message, (context or {}).get('report_progress'))
+        return {"status": "ok", "message": message, "background": True}
+
+    def _wait_for_check(self, start_message, report):
+        """Stay in the Dispatcharr task until the check ends, and return its outcome.
+
+        Celery replaces a worker process that went over its memory limit as soon as the process has
+        no task. Returning while the check ran in a thread let that end the check part way.
+        """
+        def tell(percent, message):
+            try:
+                if report:
+                    report(percent, message)
+            except Exception as e:
+                LOGGER.debug(f"{LOG_PREFIX} Could not report progress: {e}")
+
+        tell(0, start_message)
+        thread = self._thread
+        while thread.is_alive():
+            thread.join(5)
+            current, total = self.check_progress.get('current', 0), self.check_progress.get('total', 0)
+            if thread.is_alive() and total:
+                tell(min(99, int(current / total * 100)), f"Checking streams {current}/{total}")
+
+        if self._interrupted_check():
+            return self._last_results_message()["message"]
+        if self._stop_event.is_set():
+            return "Stream check cancelled."
+        results = self._load_json_file(self.results_file) or []
+        counts = ", ".join(f"{name}: {sum(1 for r in results if r.get('status') == name)}"
+                           for name in ("Alive", "Dead", "Skipped"))
+        return f"Stream check finished. {len(results)} streams checked. {counts}."
 
     def _process_streams_background(self, all_streams, settings, logger):
         """Background processing of streams to avoid request timeout"""
@@ -3409,6 +3668,7 @@ class Plugin:
         delay = max(0, float(settings.get("stream_check_delay", 2) or 0))
         self.timeout_retry_queue = []
         streams_processed_since_retry = 0
+        partial_run = self._start_partial_results(len(all_streams))
         tracker = ProgressTracker(len(all_streams), "Stream Check", logger)
 
         # Load channel data for metadata updates
@@ -3454,6 +3714,7 @@ class Plugin:
                     logger.info(f"Added '{stream_data.get('channel_name')}' to retry queue due to {result.get('error_type')}")
 
                 results.append({**stream_data, **result})
+                self._add_partial_result(partial_run, results[-1])
                 self._mark_stream_done(stream_data.get('stream_id'))
                 streams_processed_since_retry += 1
                 tracker.update()
@@ -3486,6 +3747,7 @@ class Plugin:
                             if (existing_result.get('channel_id') == retry_stream.get('channel_id') and
                                 existing_result.get('stream_id') == retry_stream.get('stream_id')):
                                 results[j] = {**retry_stream, **retry_result}
+                                self._add_partial_result(partial_run, results[j])
                                 break
 
                         # If still has retryable error, add back to queue for another retry
@@ -3530,9 +3792,10 @@ class Plugin:
                         if (existing_result.get('channel_id') == retry_stream.get('channel_id') and
                             existing_result.get('stream_id') == retry_stream.get('stream_id')):
                             results[j] = {**retry_stream, **retry_result}
+                            self._add_partial_result(partial_run, results[j])
                             break
 
-            self._save_json_file(self.results_file, results, indent=2)
+            self._save_final_results(partial_run, results, logger)
 
         except Exception as e:
             logger.error(f"Background stream processing error: {e}")
@@ -3571,6 +3834,7 @@ class Plugin:
         # Thread-safe data structures
         results_lock = threading.Lock()
         results_dict = {}  # Use dict to track results by stream index
+        partial_run = self._start_partial_results(len(all_streams))
 
         # Load channel data for metadata updates
         channel_map = {}
@@ -3622,6 +3886,7 @@ class Plugin:
 
                         with results_lock:
                             results_dict[index] = {**stream_data, **result}
+                            self._add_partial_result(partial_run, results_dict[index])
                             self.check_progress["current"] = len(results_dict)
                             self._save_progress()
                             tracker.update()
@@ -3639,6 +3904,7 @@ class Plugin:
                                 'framerate_num': 0,
                                 'ffprobe_data': {}
                             }
+                            self._add_partial_result(partial_run, results_dict[index])
                             self.check_progress["current"] = len(results_dict)
                             self._save_progress()
                             tracker.update()
@@ -3718,6 +3984,7 @@ class Plugin:
                                     
                                     # Update the result
                                     results[result_index] = {**results[result_index], **retry_result}
+                                    self._add_partial_result(partial_run, results[result_index])
                                 except Exception as e:
                                     logger.error(f"Error during retry: {e}")
                                 finally:
@@ -3734,7 +4001,7 @@ class Plugin:
                             self.check_progress["current"] = self.check_progress["total"]
                             self._save_progress()
 
-            self._save_json_file(self.results_file, results, indent=2)
+            self._save_final_results(partial_run, results, logger)
 
         except Exception as e:
             logger.error(f"Background parallel stream processing error: {e}")
@@ -4360,9 +4627,10 @@ class Plugin:
 
     def view_table_action(self, settings, logger):
         """Display results in table format"""
-        results = self._load_json_file(self.results_file)
+        results, partial_note = self._results_to_show()
         if results is None: return {"status": "error", "message": "No results available."}
-        lines = ["="*120, f"{'Channel Name':<35} {'Status':<8} {'Format':<8} {'FPS':<8} {'Error Type':<20} {'Error Details':<35}", "="*120]
+        lines = [f"Partial results: {partial_note}"] if partial_note else []
+        lines += ["="*120, f"{'Channel Name':<35} {'Status':<8} {'Format':<8} {'FPS':<8} {'Error Type':<20} {'Error Details':<35}", "="*120]
         for r in results:
             fps = r.get('framerate_num', 0)
             fps_str = f"{fps:.1f}" if fps > 0 else "N/A"
@@ -4674,7 +4942,7 @@ class Plugin:
 
     def export_results_action(self, settings, logger):
         """Export results to CSV"""
-        results = self._load_json_file(self.results_file)
+        results, partial_note = self._results_to_show()
         if results is None: return {"status": "error", "message": "No results to export."}
 
         # Flatten ffprobe_data and round framerate for cleaner CSV
@@ -4699,6 +4967,8 @@ class Plugin:
         with open(filepath, 'w', newline='', encoding='utf-8') as f:
             # Write header comments
             header_comments = self._generate_csv_header_comments(settings, results)
+            if partial_note:
+                header_comments.insert(1, f"# Partial results: {partial_note}. The check stopped before it finished.")
             for comment_line in header_comments:
                 f.write(comment_line + '\n')
 
@@ -4714,6 +4984,8 @@ class Plugin:
         pruned = self._prune_csv_exports(settings.get('csv_retention_days'),
                                          protect=filename)
         message = f"Results exported to {filepath}"
+        if partial_note:
+            message = f"Partial results ({partial_note}) exported to {filepath}"
         if pruned:
             message += (f". Also removed {pruned} older export"
                         f"{'s' if pruned != 1 else ''}.")

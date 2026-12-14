@@ -131,6 +131,7 @@ The plugin's private state is kept in a data folder that Dispatcharr creates for
 | What | Where |
 |---|---|
 | Last results, loaded channels, windowed resume state, original groups for Restore | `<data folder>` (`results.json`, `loaded_channels.json`, `pending_resume.json`, `channel_state.json`) |
+| Streams checked so far in a check that has not finished | `<data folder>` (`results_partial.jsonl`) |
 | Streams-checked tally and the record of how far it was copied | `<data folder>` (`stream_counts.jsonl`, `stream_counts.offsets.json`) |
 | Anonymous usage install id and timing | `<data folder>/usage/iptv_checker/` |
 | Scheduler owner record, reload flag, fired-minute claims | Beside the data folder: `/data/plugins/_data/iptv_checker.scheduler.pid`, `iptv_checker.scheduler_reload.flag` and the folder `iptv_checker.fire_claims/` |

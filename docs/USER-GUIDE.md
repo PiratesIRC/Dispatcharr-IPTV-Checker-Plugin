@@ -143,10 +143,16 @@ would quietly leave a group being checked and acted on, which is the outcome you
    checked**, so a filter that selects far more or far fewer than you expected is obvious before you
    start.
 2. **Load Groups** gathers the channels and their streams. Large lists load in the background.
-3. **Start Check** runs the probes in a background thread and returns immediately with an estimate.
+3. **Start Check** runs the probes in the background. On Dispatcharr 0.34 and later the check is a
+   Dispatcharr task: it uses one of Dispatcharr's background worker processes until it ends, and a
+   notification shows the result. Cancel the check before you reload the plugin.
 4. **View Status** shows a live percentage and estimated finish time while a check runs, then the
    last results once it finishes. It stays honest through retry passes rather than jumping to 100% early.
-5. **Cancel Check** stops cleanly. Already-probed results are kept.
+   If the check was cancelled, or stopped for another reason such as a Dispatcharr restart, it says
+   how many streams were checked. Export CSV then exports those streams. Rename, move and delete
+   ignore an unfinished check and use the last finished one.
+5. **Cancel Check** stops the check after the streams being probed have finished. The
+   streams already checked stay available to View Status and Export CSV.
 
 Streams that fail with a transient error are queued and retried after the rest of the list, giving
 the provider time to recover, rather than being hammered immediately.
@@ -498,6 +504,7 @@ Every setting above defaults to off, and the retention setting defaults to 0.
 | HTML report, dated copies and report CSV | `/config/iptv_checker/` |
 | CSV exports | `/data/exports/` |
 | Last results | `<data folder>/results.json` |
+| Streams checked so far, removed when the check finishes | `<data folder>/results_partial.jsonl` |
 | Loaded channels | `<data folder>/loaded_channels.json` |
 | Progress state | `/data/plugins/_data/iptv_checker.progress.json` |
 | Windowed resume state | `<data folder>/pending_resume.json` |
