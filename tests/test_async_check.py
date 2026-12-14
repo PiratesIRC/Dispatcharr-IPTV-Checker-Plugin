@@ -201,6 +201,15 @@ def test_a_cancelled_scheduled_check_exports_but_changes_no_channel(
         return _row()
 
     monkeypatch.setattr(plugin, "check_stream", check)
+    real_save = plugin._save_progress
+
+    def slow_save():
+        """Widen the gap between idle in memory and idle on disk."""
+        if plugin.check_progress.get("status") == "idle":
+            threading.Event().wait(0.3)
+        real_save()
+
+    monkeypatch.setattr(plugin, "_save_progress", slow_save)
     plugin._execute_scheduled_check(dict(SETTINGS, scheduler_rename_dead=True,
                                          scheduler_rename_dead_channels=True,
                                          scheduler_restore_channels=True))

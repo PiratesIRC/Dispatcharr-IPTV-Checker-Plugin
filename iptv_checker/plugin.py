@@ -601,7 +601,7 @@ class Plugin:
     
     # Explicitly set the plugin key
     key = "iptv_checker"
-    version = "1.26.3401200"
+    version = "1.26.3480123"
 
     # Fields and actions are defined in plugin.json (single source of truth)
     def __init__(self):
@@ -2544,6 +2544,12 @@ class Plugin:
             # that still holds the PREVIOUS run, re-applying that run's verdicts at an
             # arbitrary later time and potentially deleting a channel that has since
             # recovered.
+            # The status turns idle in memory just before it does on disk, and the partial rows
+            # are read by the status on disk, so let the check thread finish writing.
+            thread = getattr(self, '_thread', None)
+            if thread and self.check_progress.get('status') != 'running':
+                thread.join(30)
+
             # A cancelled check writes no results file, but its partial rows are still exported
             # below; the stop-event check after the export then ends the session.
             cancelled = self._stop_event.is_set() and self._interrupted_check()

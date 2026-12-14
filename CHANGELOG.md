@@ -2,6 +2,20 @@
 
 Newest first. Versions are calver Major.YY.DDDHHMM (UTC).
 
+## 1.26.3480123 (2026-12-14)
+
+### Fixed
+
+- **A stream check started with the button is no longer stopped by Dispatcharr's memory limit.** On Dispatcharr 0.34 the check ran inside a background worker process that Dispatcharr could replace after it used too much memory. The check then ended with no results and no error. The check now runs as a Dispatcharr task until it ends, and Dispatcharr does not replace a worker process in the middle of a task.
+- **An interrupted check keeps the streams it finished.** Results were saved only at the end of a check. Each finished stream is now saved as it completes. If the check is cancelled, or Dispatcharr restarts, View Status says how many streams were checked and Export CSV exports them, labelled as partial.
+- **View Status no longer shows a stopped check as running.** It detects that the process running the check has ended.
+- **Cancel Stream Check works whichever Dispatcharr process receives it.** Before, it could report a check as cancelled while the check continued. A cancelled scheduled check still exports its CSV and changes no channels.
+
+### Changed
+
+- **A cancelled check no longer replaces the last finished results.** Rename, move and delete read those results, and a channel whose backup stream had not been checked yet could look dead. They now use the last check that finished. A scheduled check that stops because its time window closed still saves its results as before.
+- **Dispatcharr asks you to allow "Run background tasks" when you update.** The button check needs it. The check uses one of Dispatcharr's background worker processes until it ends, and a second check cannot start while one is running. Cancel a running check before you reload the plugin.
+
 ## 1.26.3401200 (2026-12-06)
 
 ### Fixed
