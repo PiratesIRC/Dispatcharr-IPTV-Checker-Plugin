@@ -2,6 +2,12 @@
 
 Newest first. Versions are calver Major.YY.DDDHHMM (UTC).
 
+## 1.26.3492343 (2026-12-15)
+
+### Fixed
+
+- **A scheduled check that needs more than one time window now ends with the results of every window.** When the channel list did not fit in one window, the next window checked the streams that were left and saved only those. The report, the CSV export, Restore Recovered Channels, the rename, move and delete actions and the Stream-Mapparr trigger of the window that finished the list then saw only that part of the list. A channel whose streams were checked in different windows was judged on some of its streams, so a backup stream that played in the first window was not counted. The results of the earlier windows are now kept in `results_window.json` beside `results.json` and added to the results of the window that continues the list. If Dispatcharr restarts during a window, the streams already checked in that window are kept too.
+
 ## 1.26.3480123 (2026-12-14)
 
 ### Fixed
