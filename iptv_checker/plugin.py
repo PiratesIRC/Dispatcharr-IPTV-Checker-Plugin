@@ -606,6 +606,7 @@ class Plugin:
     # Fields and actions are defined in plugin.json (single source of truth)
     def __init__(self):
         self.results_file = PluginConfig.RESULTS_FILE
+        self._window_carry_rows = None
         self.loaded_channels_file = PluginConfig.LOADED_CHANNELS_FILE
         self.progress_file = PluginConfig.PROGRESS_FILE
         self.pending_resume_file = PluginConfig.PENDING_RESUME_FILE
@@ -1562,10 +1563,16 @@ class Plugin:
         return os.path.splitext(self.results_file)[0] + "_partial.jsonl"
 
     def _start_partial_results(self, total):
-        """Begin a new partial file and return its run id."""
+        """Begin a new partial file and return its run id.
+
+        A check inside a schedule window records which windowed run it belongs to, so a resume
+        after a container restart can take in the rows of a check that was killed.
+        """
         run = uuid.uuid4().hex
+        window_run = self._window_run_id() if self._active_window_end is not None else None
         try:
-            self._save_json_file(self._partial_results_file(), {"run": run, "total": total})
+            self._save_json_file(self._partial_results_file(),
+                                 {"run": run, "total": total, "window_run": window_run})
         except Exception as e:
             LOGGER.warning(f"Could not start the partial results file: {e}")
         return run
@@ -1592,11 +1599,89 @@ class Plugin:
         and a channel whose backup stream was never reached would look dead to them. A window that
         closed part way does not set the stop event and is saved as usual.
         """
+        carry = getattr(self, '_window_carry_rows', None) or []
+        windowed = self._active_window_end is not None
         if self._stop_event.is_set():
             logger.info(f"Stream check was cancelled after {len(results)} streams; "
                         "keeping the results of the last finished check.")
-        elif self._save_json_file(self.results_file, results, indent=2):
+            if windowed and self._has_pending_resume():
+                # These streams are no longer pending, so the next window will not check them again.
+                probed = [r for r in results if r.get('error_type') != 'Cancelled']
+                self._save_window_carry(self._merge_result_rows(carry, probed))
+            return
+        to_save = self._merge_result_rows(carry, results) if carry else results
+        if self._save_json_file(self.results_file, to_save, indent=2):
             self._clear_partial_results(run)
+            if windowed:
+                if self._has_pending_resume():
+                    self._save_window_carry(to_save)
+                else:
+                    self._clear_window_carry()
+
+    # ---------------- Rows of earlier windows of a scheduled check ----------------
+    # A list too long for one schedule window continues in the next. pending_resume.json then
+    # holds only the streams left, so each window checks only those. results_window.json keeps
+    # the rows of the earlier windows, tied to the run by pending_resume.json's started_at, and
+    # the next window merges them into results.json. Without it the window that finishes the
+    # list reports, renames, moves and deletes on that window's streams alone.
+
+    def _window_results_file(self):
+        return os.path.splitext(self.results_file)[0] + "_window.json"
+
+    def _window_run_id(self):
+        pending = self._load_json_file(self.pending_resume_file)
+        return pending.get('started_at') if isinstance(pending, dict) else None
+
+    @staticmethod
+    def _merge_result_rows(older, newer):
+        """older plus newer, one row per (channel, stream); a newer row replaces an older one."""
+        merged = {}
+        for row in list(older or []) + list(newer or []):
+            merged[(row.get('channel_id'), row.get('stream_id'))] = row
+        return list(merged.values())
+
+    def _load_window_carry(self):
+        """The saved rows of the windowed run that pending_resume.json belongs to, else []."""
+        run_id = self._window_run_id()
+        saved = self._load_json_file(self._window_results_file())
+        if not run_id or not isinstance(saved, dict) or saved.get('started_at') != run_id:
+            return []
+        rows = saved.get('rows')
+        return rows if isinstance(rows, list) else []
+
+    def _save_window_carry(self, rows):
+        run_id = self._window_run_id()
+        if run_id:
+            self._save_json_file(self._window_results_file(), {"started_at": run_id, "rows": rows})
+
+    def _clear_window_carry(self):
+        try:
+            os.remove(self._window_results_file())
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            LOGGER.warning(f"Could not remove the saved window results: {e}")
+
+    def _carry_rows_for_resume(self, logger):
+        """Rows of the earlier windows of this run, for a window that continues the list.
+
+        Takes in the partial rows of a check of this run that was killed (a container restart),
+        because those streams are no longer pending. Drops rows of channels deleted since.
+        """
+        run_id = self._window_run_id()
+        if not run_id:
+            return []
+        rows = self._load_window_carry()
+        partial = self._load_partial_results()
+        if partial and partial.get('window_run') == run_id and partial.get('rows'):
+            rows = self._merge_result_rows(rows, partial['rows'])
+        if rows:
+            channel_ids = list({r.get('channel_id') for r in rows})
+            live_ids = set(Channel.objects.filter(id__in=channel_ids).values_list('id', flat=True))
+            rows = [r for r in rows if r.get('channel_id') in live_ids]
+            self._save_window_carry(rows)
+        logger.info(f"⏰ WINDOW RESUME: keeping {len(rows)} results from earlier windows of this run")
+        return rows
 
     def _clear_partial_results(self, run):
         """Remove the partial file, unless another check has started a new one since."""
@@ -1623,7 +1708,8 @@ class Plugin:
                             rows[(row.get("channel_id"), row.get("stream_id"))] = row
                     except (ValueError, KeyError, TypeError, AttributeError):
                         continue
-            return {"total": header["total"], "rows": list(rows.values())}
+            return {"total": header["total"], "rows": list(rows.values()),
+                    "window_run": header.get("window_run")}
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return None
 
@@ -1722,7 +1808,7 @@ class Plugin:
         LEFTOVER_TEMP_AGE_SECONDS, so a save in progress is never touched.
         """
         state_paths = [self.progress_file, self.results_file, self._partial_results_file(),
-                       self.loaded_channels_file,
+                       self._window_results_file(), self.loaded_channels_file,
                        self.pending_resume_file, self.channel_state_file]
         old_progress = _rollout_old_path("PROGRESS_FILE")
         if old_progress:
@@ -2503,9 +2589,11 @@ class Plugin:
         try:
             # Step 1: Load Groups (or apply pending resume in window mode)
             resumed = False
+            self._window_carry_rows = None
             if is_window and self._apply_pending_resume_to_loaded_channels(settings, scheduled_logger):
                 resumed = True
                 LOGGER.info("⏰ SCHEDULED: Resuming from prior window")
+                self._window_carry_rows = self._carry_rows_for_resume(scheduled_logger)
             else:
                 LOGGER.info("⏰ SCHEDULED: Loading groups...")
                 load_result = self.load_groups_action(settings, scheduled_logger)
@@ -2516,6 +2604,7 @@ class Plugin:
 
                 LOGGER.info(f"⏰ SCHEDULED: {load_result.get('message')}")
                 if is_window:
+                    self._clear_window_carry()  # a new run: rows saved by an older one do not belong
                     self._seed_pending_from_loaded_channels(settings)
 
             # Step 2: Start Stream Check
@@ -2705,6 +2794,9 @@ class Plugin:
             # scan runs on to the end of the list instead of stopping at its window end.
             if is_window and not scan_unfinished:
                 self._clear_window_state()
+            # A scan still running saves its results later and needs the earlier windows' rows.
+            if not scan_unfinished:
+                self._window_carry_rows = None
 
     def _trigger_stream_mapparr(self, settings, logger):
         """Call the Stream-Mapparr plugin's post-scan handler, in process.
