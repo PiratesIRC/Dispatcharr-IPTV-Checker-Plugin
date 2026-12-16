@@ -1,11 +1,12 @@
 """A scheduled check that spans several windows must end with the rows of every window.
 
-Measured 2026-12-15 on the live container: a list of 5,859 streams did not fit in one
-23:00 to 05:00 window. The second window resumed with the 2,039 streams left and wrote only
-those rows to results.json, so the report, the CSV, Restore Recovered Channels and every
-rename, move and delete of the window that finished the list saw one third of the lineup.
-A channel whose streams were split across the two windows was judged on the second window's
-streams only, so a backup that played on the first night was ignored.
+Measured 2026-12-16 on the live container: a list of about 9,270 streams took three
+23:00 to 05:00 windows (3,499, 3,808 and 2,039 streams). The last window resumed with the
+2,039 streams left and wrote only those rows to results.json, so the report, the CSV,
+Restore Recovered Channels and every rename, move and delete of the window that finished the
+list saw about a fifth of the lineup. A channel whose streams were split across windows was
+judged on the last window's streams only, so a backup that played on an earlier night was
+ignored.
 
 The rows of the earlier windows are kept in results_window.json, tied to the run by the
 started_at value of pending_resume.json, and merged into results.json when the list
