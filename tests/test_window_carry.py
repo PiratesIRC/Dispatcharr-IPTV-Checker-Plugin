@@ -190,6 +190,25 @@ def test_resume_keeps_rows_of_channels_that_still_exist(plugin, pmod, quiet_logg
     assert _read(plugin._window_results_file())["rows"] == [_row(1, 11, "Alive")]
 
 
+def test_resume_keeps_every_row_when_the_channel_lookup_fails(plugin, pmod, quiet_logger, monkeypatch, caplog):
+    """The deleted-channel filter is a backstop: a database error keeps the rows unfiltered,
+    logs a warning, and lets the window run, instead of stopping the window (DR-010)."""
+    _write_pending(plugin)
+    _write_carry(plugin, [_row(1, 11, "Alive"), _row(3, 33, "Dead")])
+
+    def broken_filter(**kwargs):
+        raise RuntimeError("database is unavailable")
+    monkeypatch.setattr(pmod.Channel.objects, "filter", broken_filter)
+
+    with caplog.at_level("WARNING"):
+        rows = plugin._carry_rows_for_resume(quiet_logger)
+
+    assert rows == [_row(1, 11, "Alive"), _row(3, 33, "Dead")]
+    assert _read(plugin._window_results_file())["rows"] == rows
+    assert any("RuntimeError" in r.getMessage() and r.levelname == "WARNING" for r in caplog.records)
+    assert not any("database is unavailable" in r.getMessage() for r in caplog.records)
+
+
 def test_resume_takes_in_the_rows_of_a_process_that_was_killed(plugin, pmod, quiet_logger):
     """A container restart leaves the probed rows only in the partial file, and the resumed
     scan overwrites that file before it checks anything."""

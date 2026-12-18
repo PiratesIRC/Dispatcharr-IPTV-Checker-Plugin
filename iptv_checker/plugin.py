@@ -601,7 +601,7 @@ class Plugin:
     
     # Explicitly set the plugin key
     key = "iptv_checker"
-    version = "1.26.3492343"
+    version = "1.26.3521301"
 
     # Fields and actions are defined in plugin.json (single source of truth)
     def __init__(self):
@@ -1677,8 +1677,13 @@ class Plugin:
             rows = self._merge_result_rows(rows, partial['rows'])
         if rows:
             channel_ids = list({r.get('channel_id') for r in rows})
-            live_ids = set(Channel.objects.filter(id__in=channel_ids).values_list('id', flat=True))
-            rows = [r for r in rows if r.get('channel_id') in live_ids]
+            try:
+                live_ids = set(Channel.objects.filter(id__in=channel_ids).values_list('id', flat=True))
+                rows = [r for r in rows if r.get('channel_id') in live_ids]
+            except Exception as e:
+                # A backstop: keep every carried row rather than stop the window.
+                LOGGER.warning(f"Could not look up which carried channels still exist ({type(e).__name__}); "
+                               "keeping all carried rows")
             self._save_window_carry(rows)
         logger.info(f"⏰ WINDOW RESUME: keeping {len(rows)} results from earlier windows of this run")
         return rows
