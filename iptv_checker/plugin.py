@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import stat
+import sys
 import tempfile
 import csv
 import fnmatch
@@ -17,6 +18,7 @@ import hashlib
 import time
 import uuid
 import threading
+import types
 import urllib.request
 import urllib.error
 import urllib.parse
@@ -79,6 +81,8 @@ _scheduler_stop_event = threading.Event()
 # finds the old threads by name through threading.enumerate() and sets theirs.
 SCHEDULER_THREAD_NAME = "iptv-checker-scheduler"
 SCHEDULER_STOP_ATTR = "_iptv_checker_stop_event"
+# The sys.modules key that holds the election lock (see _process_election_lock).
+SCHEDULER_STATE_MODULE = "_iptv_checker_scheduler_state"
 # None until first checked: whether this Dispatcharr draws the 0.34 form.
 _settings_form_034 = None
 _scheduler_pending_run = False  # Flag to queue a run if check already in progress
@@ -563,6 +567,19 @@ def _process_start_ticks(pid):
         return None
 
 
+def _process_election_lock():
+    """The lock that every copy of this module in this process shares for the scheduler election.
+
+    Dispatcharr can execute this module twice at the same moment in one process (two discovery
+    passes in two threads), and a module global is separate in each copy. The lock is therefore
+    parked in sys.modules, in a module with no __file__ so that a plugin unload leaves it alone.
+    It is named by PID so that a child forked during an election uses its own lock, not the copy
+    of its parent's held one.
+    """
+    holder = sys.modules.setdefault(SCHEDULER_STATE_MODULE, types.ModuleType(SCHEDULER_STATE_MODULE))
+    return vars(holder).setdefault(f"election_lock_{os.getpid()}", threading.Lock())
+
+
 def _in_plugin_task():
     """True when Dispatcharr 0.34 or later is running this action as a Celery task.
 
@@ -926,6 +943,23 @@ class Plugin:
                         "worker); not eligible to host the scheduler.")
             return False
 
+        # Two copies of this module can reach this point at the same moment in one process. The
+        # records name only a PID, so the copies cannot tell each other apart: the loser used all
+        # its attempts on its sibling's guard and could then give back a record the sibling had
+        # won (bug-036). One copy runs the election; the other steps aside and touches no record. It
+        # does not wait, because a second win would resume an interrupted check twice.
+        lock = _process_election_lock()
+        if not lock.acquire(blocking=False):
+            LOGGER.info(f"Another copy of this plugin in process {os.getpid()} is running the "
+                        "scheduler election; this copy will skip scheduler bootstrap.")
+            return False
+        try:
+            return self._elect_scheduler_records()
+        finally:
+            lock.release()
+
+    def _elect_scheduler_records(self):
+        """True iff this process now holds every owner record. A loss gives back those it held."""
         # While the rollout keeps the old /data record, a worker on the previous release takes
         # that record too, so it sees this process as the owner. The old record is taken first, the
         # order the previous release uses. A lost election gives back what was taken here.
