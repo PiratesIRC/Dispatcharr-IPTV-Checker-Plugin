@@ -121,6 +121,16 @@ def _isolate_fire_claim_dir(tmp_path, monkeypatch):
     )
 
 
+@pytest.fixture(autouse=True)
+def _fresh_process_locks(monkeypatch):
+    """Give every test its own per-process locks (plugin._process_lock).
+
+    They live in sys.modules for the life of the process, so a test that captures the resume
+    thread without running it would leave "scheduled_check" held for every test after it.
+    """
+    monkeypatch.delitem(sys.modules, plugin_mod.SCHEDULER_STATE_MODULE, raising=False)
+
+
 @pytest.fixture
 def plugin(tmp_path):
     """A Plugin instance built without running __init__ (no scheduler threads,

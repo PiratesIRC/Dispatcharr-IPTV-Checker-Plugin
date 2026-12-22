@@ -81,7 +81,7 @@ _scheduler_stop_event = threading.Event()
 # finds the old threads by name through threading.enumerate() and sets theirs.
 SCHEDULER_THREAD_NAME = "iptv-checker-scheduler"
 SCHEDULER_STOP_ATTR = "_iptv_checker_stop_event"
-# The sys.modules key that holds the election lock (see _process_election_lock).
+# The sys.modules key that holds the per-process locks (see _process_lock).
 SCHEDULER_STATE_MODULE = "_iptv_checker_scheduler_state"
 # None until first checked: whether this Dispatcharr draws the 0.34 form.
 _settings_form_034 = None
@@ -567,17 +567,20 @@ def _process_start_ticks(pid):
         return None
 
 
-def _process_election_lock():
-    """The lock that every copy of this module in this process shares for the scheduler election.
+def _process_lock(name):
+    """A lock that every copy of this module in this process shares, one per name.
+
+    "election" is held during the scheduler election, "scheduled_check" while a scheduled or
+    resumed check runs.
 
     Dispatcharr can execute this module twice at the same moment in one process (two discovery
     passes in two threads), and a module global is separate in each copy. The lock is therefore
     parked in sys.modules, in a module with no __file__ so that a plugin unload leaves it alone.
-    It is named by PID so that a child forked during an election uses its own lock, not the copy
-    of its parent's held one.
+    It is named by PID so that a child forked while it is held uses its own lock, not the copy of
+    its parent's held one.
     """
     holder = sys.modules.setdefault(SCHEDULER_STATE_MODULE, types.ModuleType(SCHEDULER_STATE_MODULE))
-    return vars(holder).setdefault(f"election_lock_{os.getpid()}", threading.Lock())
+    return vars(holder).setdefault(f"{name}_lock_{os.getpid()}", threading.Lock())
 
 
 def _in_plugin_task():
@@ -948,7 +951,7 @@ class Plugin:
         # its attempts on its sibling's guard and could then give back a record the sibling had
         # won (bug-036). One copy runs the election; the other steps aside and touches no record. It
         # does not wait, because a second win would resume an interrupted check twice.
-        lock = _process_election_lock()
+        lock = _process_lock("election")
         if not lock.acquire(blocking=False):
             LOGGER.info(f"Another copy of this plugin in process {os.getpid()} is running the "
                         "scheduler election; this copy will skip scheduler bootstrap.")
@@ -1425,6 +1428,39 @@ class Plugin:
         pending = self._load_json_file(self.pending_resume_file)
         return bool(pending and pending.get('remaining_stream_ids'))
 
+    def _run_scheduled_check(self, settings):
+        """Run a scheduled check from the scheduler loop, holding the lock that tells every other
+        copy of this module in the process not to resume it (see _maybe_resume_after_restart).
+
+        A lock already held does not stop this run: skipping a schedule is worse than a duplicate.
+        """
+        check_lock = _process_lock("scheduled_check")
+        held = check_lock.acquire(blocking=False)
+        try:
+            self._execute_scheduled_check(self._fresh_settings(settings))
+        finally:
+            if held:
+                check_lock.release()
+
+    def _check_is_running(self):
+        """True while a stream check runs, for the scheduler loop.
+
+        A copy of this module loaded during a check reads "running" from disk, and the copy that
+        runs the check does not update this one. So a "running" that this copy did not start is
+        read from disk again; otherwise every later schedule would be queued and never run. An
+        idle copy does not look, so it does not see a check that another copy started later. A
+        record left by a check that died is cleared first, but never while a check in this process
+        holds the lock: a slow check can go a long time without writing.
+        """
+        if self.check_progress.get('status') != 'running':
+            return False
+        thread = getattr(self, '_thread', None)
+        if not (thread and thread.is_alive()):
+            if not _process_lock("scheduled_check").locked():
+                self._normalize_stale_progress()
+            self.check_progress = self._load_progress()
+        return self.check_progress.get('status') == 'running'
+
     def _maybe_resume_after_restart(self, settings):
         """If a window was open when the container died, kick off the check immediately."""
         if not _as_bool(settings.get("schedule_window_enabled"), False):
@@ -1456,6 +1492,14 @@ class Plugin:
                 "for the next window rather than resuming now"
             )
             return
+        # Every copy of this module in the scheduler's process gets here: two copies loaded at start,
+        # or a new one from a plugin reload while the check runs (bug-037). The check that holds
+        # this lock is working through the same pending file, so a second one would probe the
+        # same streams again. Taken before the thread starts, so the next copy cannot slip past.
+        check_lock = _process_lock("scheduled_check")
+        if not check_lock.acquire(blocking=False):
+            LOGGER.info("⏰ WINDOW: a scheduled check is already running in this process; not resuming it again")
+            return
         LOGGER.info(f"⏰ WINDOW: pending state detected (ends {end.isoformat()}); resuming check after restart")
         # Set the guard BEFORE spawning so the scheduler_loop's first tick
         # doesn't queue a duplicate cron-fire while the resume is starting up.
@@ -1470,12 +1514,18 @@ class Plugin:
                 )
             finally:
                 self._restart_resume_active = False
+                check_lock.release()
 
-        threading.Thread(
-            target=_do_resume,
-            daemon=True,
-            name="iptv-checker-restart-resume"
-        ).start()
+        try:
+            threading.Thread(
+                target=_do_resume,
+                daemon=True,
+                name="iptv-checker-restart-resume"
+            ).start()
+        except Exception:
+            self._restart_resume_active = False
+            check_lock.release()
+            raise
 
     # ---------------- /Windowed schedule helpers ----------------
 
@@ -2445,7 +2495,7 @@ class Plugin:
                             LOGGER.info(f"⏰ SCHEDULED RUN triggered at {now.strftime('%Y-%m-%d %H:%M:%S')} for cron: {cron_expr}")
 
                             # Check if a check is already running
-                            if self.check_progress.get('status') == 'running':
+                            if self._check_is_running():
                                 if getattr(self, '_restart_resume_active', False):
                                     LOGGER.info("Cron fire ignored: restart-resume is in progress for this window")
                                 else:
@@ -2456,18 +2506,18 @@ class Plugin:
                                 # (not the closure's snapshot — settings may have been edited
                                 # since the scheduler started).
                                 try:
-                                    self._execute_scheduled_check(self._fresh_settings(settings))
+                                    self._run_scheduled_check(settings)
                                 except Exception as e:
                                     LOGGER.error(f"Scheduled check failed: {e}", exc_info=True)
 
                             break  # Only trigger one schedule per check cycle
 
                     # Check if there's a pending run and no check is currently running
-                    if _scheduler_pending_run and self.check_progress.get('status') != 'running':
+                    if _scheduler_pending_run and not self._check_is_running():
                         LOGGER.info("⏰ Executing queued scheduled run")
                         _scheduler_pending_run = False
                         try:
-                            self._execute_scheduled_check(self._fresh_settings(settings))
+                            self._run_scheduled_check(settings)
                         except Exception as e:
                             LOGGER.error(f"Queued scheduled check failed: {e}", exc_info=True)
                     
