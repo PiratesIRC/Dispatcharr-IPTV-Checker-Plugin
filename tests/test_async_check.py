@@ -33,7 +33,6 @@ def _env(plugin, pmod, monkeypatch):
     monkeypatch.setattr(pmod, "_process_start_ticks", lambda pid: table.get(pid))
     monkeypatch.setattr(pmod, "_container_boot_token", lambda: "boot:1")
     monkeypatch.setattr(pmod.PluginConfig, "CANCEL_POLL_SECONDS", 0.02)
-    monkeypatch.setattr(plugin, "_report_usage", lambda *a, **k: None)
     monkeypatch.setattr(plugin, "_record_streams_checked", lambda *a, **k: True)
     monkeypatch.setattr(plugin, "_trigger_frontend_refresh", lambda *a, **k: True)
     channels = [{"id": i, "name": "Sample %d" % i,

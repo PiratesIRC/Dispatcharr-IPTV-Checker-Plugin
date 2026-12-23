@@ -217,7 +217,6 @@ def test_the_normalise_on_startup_writes_the_mirror_too(rollout, plugin):
 # --- Stream tally ---------------------------------------------------------------------------------
 
 def test_a_tally_append_first_copies_the_old_ledger_tail(rollout, plugin, monkeypatch):
-    monkeypatch.setattr(pm.Plugin, "_report_usage", lambda self, *a, **k: None)
     old_ledger = rollout.old / "iptv_checker_stream_counts.jsonl"
     new_ledger = rollout.cfg.STREAM_COUNT_LEDGER_FILE
     old_ledger.write_text('{"streams": 1}\n', encoding="utf-8")

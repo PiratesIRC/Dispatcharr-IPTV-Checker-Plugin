@@ -10,7 +10,7 @@ import pathlib
 import iptv_checker.storage as storage
 
 PKG = pathlib.Path(storage.__file__).parent
-VENDORED = {"notify_client.py", "report_chrome.py", "usage_client.py", "plugin_storage.py"}
+VENDORED = {"notify_client.py", "report_chrome.py", "plugin_storage.py"}
 STAYS = {"DATA_DIR", "EXPORTS_DIR"}
 
 

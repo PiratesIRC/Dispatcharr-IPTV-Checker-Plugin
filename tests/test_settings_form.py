@@ -401,7 +401,6 @@ def test_run_hands_the_written_back_value_to_the_action(plugin, pmod, monkeypatc
         return {"status": "ok", "message": "done"}
 
     plugin.add_video_format_suffix_action = action
-    plugin._report_usage = lambda *a, **k: None
     plugin.run("add_video_format_suffix", {}, {
         "settings": {"video_format_suffix_list": ["FHD"], "video_format_suffixes": "SD"},
         "logger": logging.getLogger("test")})
@@ -505,7 +504,6 @@ def test_run_toast_marks_partial_with_a_warning_sign(plugin, pmod, monkeypatch):
     sent = []
     monkeypatch.setattr(pmod, "send_websocket_update", lambda *a, **k: sent.append(a[2]["message"]))
     plugin.clear_csv_exports_action = lambda s, lg: {"status": "partial", "message": "half"}
-    plugin._report_usage = lambda *a, **k: None
     plugin.run("clear_csv_exports", {}, {"settings": {}, "logger": logging.getLogger("test")})
     assert sent and sent[-1].startswith(chr(0x26A0))
 

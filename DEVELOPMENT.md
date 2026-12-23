@@ -131,13 +131,11 @@ Dispatcharr's Linux host), and creates/uploads the GitHub release.
 Upstream marketplace (`Dispatcharr/Plugins`) submission rules are in
 `README.md` -> "To the upstream marketplace".
 
-## The README "Streams Checked" counter
+## The streams-checked tally
 
-The README badges read the plugin-stats Worker (`badge/iptv_checker/streams_checked` and `badge/iptv_checker/installs`). The gist pipeline (`scripts/update_streams_checked_badge.py`, its `.ps1` wrapper, the gist id file and the scheduled task `IPTV Checker badge refresh`) was retired 2026-10-10 on operator approval, after other installs began reporting. The gist itself still exists on GitHub and is no longer updated.
-
-The number is a floor. It counts streams probed, so one stream checked on two
-nights counts twice, and it starts from the release that added the tally because
-nothing earlier was recorded anywhere that survives.
+`stream_counts.jsonl` in the data folder records how many streams each check probed. It stays on
+the install: nothing sends it. The README badge shows the download count that the plugin registry
+publishes.
 
 ## CI
 

@@ -9,7 +9,6 @@ import types
 
 import pytest
 
-import iptv_checker.plugin as pm
 import iptv_checker.storage as storage
 
 LOG = logging.getLogger("iptv_checker.tests.storage_bind")
@@ -37,7 +36,6 @@ def env(tmp_path, monkeypatch):
     old = tmp_path / "old"
     old.mkdir()
     legacy = {name: str(old / ("%s.literal" % name)) for name, _kind, _rel in storage.SPEC.table}
-    legacy["USAGE_DATA_DIR"] = str(old / "plugin_stats")
     legacy["REPORT_FALLBACK_DIR"] = str(old / "reports")
     cfg = types.SimpleNamespace(PLUGIN_DB_KEY="iptv_checker", PLUGIN_VERSION="test", **legacy)
     return types.SimpleNamespace(plugins=plugins, plugin_file=str(plugin_dir / "plugin.py"), data=data,
@@ -57,7 +55,6 @@ def test_bind_moves_every_constant_into_the_data_dir_or_beside_it(env):
     assert cfg.PENDING_RESUME_FILE == str(data / "pending_resume.json")
     assert cfg.CHANNEL_STATE_FILE == str(data / "channel_state.json")
     assert cfg.STREAM_COUNT_LEDGER_FILE == str(data / "stream_counts.jsonl")
-    assert cfg.USAGE_DATA_DIR == str(data / "usage")
     # Beside the data dirs, under the folder key (never the Hub slug).
     assert cfg.PROGRESS_FILE == str(plugins / "_data" / "iptv_checker.progress.json")
     assert cfg.SCHEDULER_LOCK_FILE == str(plugins / "_data" / "iptv_checker.scheduler.pid")
@@ -99,52 +96,6 @@ def test_old_reports_are_not_copied_to_the_shared_folder(env):
     _bind(env)
     shared = env.plugins / "_shared" / "newsflasharr" / "iptv-checker"
     assert not (shared / "report.html").exists()
-
-
-def test_the_usage_install_id_moves_into_the_usage_folder(env):
-    old_install = env.old / "plugin_stats" / "iptv_checker"
-    old_install.mkdir(parents=True)
-    (old_install / "install_id").write_text("abc123", encoding="utf-8")
-    _bind(env)
-    moved = env.data / "usage" / "iptv_checker" / "install_id"
-    assert moved.read_text(encoding="utf-8") == "abc123"
-    assert (old_install / "install_id").exists()
-
-
-def test_a_failed_install_id_copy_is_reported_as_blocked(env, monkeypatch):
-    old_install = env.old / "plugin_stats" / "iptv_checker"
-    old_install.mkdir(parents=True)
-    (old_install / "install_id").write_text("abc123", encoding="utf-8")
-    real_copy = storage._ps._copy_one
-
-    def failing_copy(dst, sources, copied):
-        if dst.endswith("install_id"):
-            raise OSError("disk full")
-        return real_copy(dst, sources, copied)
-
-    monkeypatch.setattr(storage._ps, "_copy_one", failing_copy)
-    _bind(env)
-    migration = env.cfg.STORAGE_MIGRATION
-    assert migration.install_id_blocked is True
-    assert "install_id" in migration.failed
-
-
-def test_a_blocked_install_id_silences_the_usage_reporter():
-    calls = []
-    reporter = types.SimpleNamespace(report=lambda *a, **k: calls.append(a))
-    blocked = types.SimpleNamespace(install_id_blocked=True)
-    pm._silence_usage_if_install_id_blocked(reporter, blocked).report({"x": 1})
-    assert calls == []
-
-
-def test_an_unblocked_install_id_leaves_the_usage_reporter_alone():
-    calls = []
-    reporter = types.SimpleNamespace(report=lambda *a, **k: calls.append(a))
-    clear = types.SimpleNamespace(install_id_blocked=False)
-    pm._silence_usage_if_install_id_blocked(reporter, clear).report({"x": 1})
-    assert calls == [({"x": 1},)]
-    pm._silence_usage_if_install_id_blocked(reporter, None).report({"y": 2})
-    assert calls[-1] == ({"y": 2},)
 
 
 def test_without_a_data_directory_the_constants_keep_their_legacy_values(monkeypatch, tmp_path):

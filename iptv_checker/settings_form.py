@@ -153,14 +153,6 @@ HELP_PARAGRAPHS = {
             ("Do not add -show_frames", "When both -show_frames and -show_packets are passed, ffprobe returns a combined packets_and_frames array instead of separate packets[], which stops the bitrate fallback running."),
         ],
     ),
-    "share_usage_counts": (
-        "Sends this plugin's Streams Checked total and a random id for this plugin on this install to the plugin author's counter at plugin-stats.dpas.workers.dev, at most once an hour, so the README badges count every install that runs at least one action. No names, channels, streams, providers or settings are sent.",
-        [
-            ("When it sends", "It sends when the plugin runs, at most once an hour, or ten minutes after the last report when the plugin has just recorded new work. The server stores the id with the total and the date of the last report."),
-            ("Your IP address", "The connection shows the server your public IP address; the server uses it only to limit abuse and does not store it in its database, though when an install first registers it keeps a salted one-way hash of it (of its /64 block for IPv6) for up to three days. Cloudflare, which hosts the server, keeps its own request logs."),
-            ("Turning it off", "Untick to stop sending; this install's figures are deleted from the server the next time the plugin runs after you untick."),
-        ],
-    ),
 }
 
 

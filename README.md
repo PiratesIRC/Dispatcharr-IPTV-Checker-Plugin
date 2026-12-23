@@ -10,8 +10,7 @@
 
 [![GitHub Release](https://img.shields.io/github/v/release/PiratesIRC/Dispatcharr-IPTV-Checker-Plugin?include_prereleases&logo=github)](https://github.com/PiratesIRC/Dispatcharr-IPTV-Checker-Plugin/releases)
 [![Downloads](https://img.shields.io/github/downloads/PiratesIRC/Dispatcharr-IPTV-Checker-Plugin/total?color=success&label=Downloads&logo=github)](https://github.com/PiratesIRC/Dispatcharr-IPTV-Checker-Plugin/releases)
-[![Streams Checked](https://img.shields.io/endpoint?url=https://plugin-stats.dpas.workers.dev/badge/iptv_checker/streams_checked)](#anonymous-usage-counts)
-[![Active Installs](https://img.shields.io/endpoint?url=https://plugin-stats.dpas.workers.dev/badge/iptv_checker/installs)](#anonymous-usage-counts)
+[![Hub Downloads](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fdispatcharr.github.io%2FPlugins%2Fmetadata%2Fiptv-checker%2Fmanifest.json&query=%24.manifest.download_count&label=Hub%20downloads)](https://github.com/Dispatcharr/Plugins/tree/main/plugins/iptv-checker)
 
 ![Top Language](https://img.shields.io/github/languages/top/PiratesIRC/Dispatcharr-IPTV-Checker-Plugin)
 ![Repo Size](https://img.shields.io/github/repo-size/PiratesIRC/Dispatcharr-IPTV-Checker-Plugin)
@@ -133,7 +132,6 @@ The plugin's private state is kept in a data folder that Dispatcharr creates for
 | Last results, loaded channels, windowed resume state, original groups for Restore | `<data folder>` (`results.json`, `loaded_channels.json`, `pending_resume.json`, `channel_state.json`) |
 | Streams checked so far in a check that has not finished | `<data folder>` (`results_partial.jsonl`) |
 | Streams-checked tally and the record of how far it was copied | `<data folder>` (`stream_counts.jsonl`, `stream_counts.offsets.json`) |
-| Anonymous usage install id and timing | `<data folder>/usage/iptv_checker/` |
 | Scheduler owner record, reload flag, fired-minute claims | Beside the data folder: `/data/plugins/_data/iptv_checker.scheduler.pid`, `iptv_checker.scheduler_reload.flag` and the folder `iptv_checker.fire_claims/` |
 | Progress file | Beside the data folder: `/data/plugins/_data/iptv_checker.progress.json` |
 | Report fallback, used only when `/config` cannot be written | `/data/plugins/_shared/newsflasharr/iptv-checker/` (the folder Newsflasharr reads) |
@@ -160,24 +158,10 @@ the release after this one.
 file has changed since the `time` recorded in it. An old file that keeps changing means a worker still runs
 the previous release.
 
-## Anonymous usage counts
+## No usage reporting
 
-The Streams Checked and Active Installs badges count every install that leaves
-the "Share anonymous usage counts" setting (on by default) ticked and runs at
-least one action or check. When an action or check finishes, at most once an
-hour, or ten minutes after the last report when a check has just checked
-streams, the plugin sends this plugin's Streams Checked total and a random id
-for this plugin on this install to the plugin author's counter at
-plugin-stats.dpas.workers.dev. The server stores that id with the total and the
-date of the last report. The connection shows the server your public IP
-address; the server uses it only to limit abuse and does not store it in its
-database, though when an install first registers it keeps a salted one-way hash
-of it (of its /64 block for IPv6) for up to three days. Cloudflare, which hosts
-the server, keeps its own request logs. No names, channels, streams, URLs,
-providers or settings are sent. The figures are self-reported by installs and
-capped by the server, not verified. Untick the setting to stop sending; this
-install's figures are deleted from the server the next time an action or check
-finishes after you untick. Details: [User Guide](docs/USER-GUIDE.md#anonymous-usage-counts).
+This plugin does not send usage counts or any other telemetry. Earlier versions reported a work total and a random
+install id by default; that code and its setting were removed.
 
 ## License
 

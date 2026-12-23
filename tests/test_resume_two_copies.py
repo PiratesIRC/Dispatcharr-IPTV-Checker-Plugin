@@ -32,7 +32,6 @@ def _instance(module, tmp_path):
     for name in ("results", "loaded_channels", "pending_resume", "progress", "channel_state"):
         setattr(inst, f"{name}_file", str(tmp_path / f"{name}.json"))
     inst.check_progress = inst._load_progress()
-    inst._report_usage = lambda *a, **k: None
     return inst
 
 

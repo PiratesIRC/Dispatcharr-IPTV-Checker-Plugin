@@ -31,7 +31,6 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from apps.channels.models import Channel, ChannelGroup, Stream, ChannelStream, ChannelProfileMembership
 from django.db import transaction
 from core.utils import send_websocket_update
-from .usage_client import UsageReporter, jsonl_sum, load_plugin_settings
 from . import settings_form
 try:
     from . import storage  # data-dir layout and the carry-over from /data (bound below)
@@ -128,9 +127,6 @@ class PluginConfig:
     # DATA_DIR and EXPORTS_DIR stay where they are; see docs/USER-GUIDE.md for what the files are.
     DATA_DIR = "/data"
     EXPORTS_DIR = "/data/exports"
-    # The anonymous usage counter keeps its own folder, one subfolder per plugin (the reporter
-    # appends the plugin key), so the data dir gets <data>/usage/iptv_checker/.
-    USAGE_DATA_DIR = "/data/plugin_stats"
     # This plugin's own export files. EXPORTS_DIR is SHARED with other plugins,
     # so every selection is scoped to this prefix: matching every .csv there
     # would delete another project's data.
@@ -290,7 +286,7 @@ class PluginConfig:
 
 # Bind the state paths to the plugin data directory, once per import. Each /data literal in
 # PluginConfig is recorded in LEGACY_PATHS and its constant rebound (storage.py). Legacy mode, or a
-# failed carry-over, leaves every constant as written. Runs before USAGE is built.
+# failed carry-over, leaves every constant as written.
 storage.bind(PluginConfig, __file__, LOGGER)
 
 
@@ -315,36 +311,6 @@ def _state_paths(name):
     old = _rollout_old_path(name)
     current = getattr(PluginConfig, name)
     return [current] if old is None else [old, current]
-
-
-def _stream_tally_total():
-    """Lifetime streams-checked total: copy the old ledger's new lines first, then sum the ledger."""
-    storage.sync_tally_tail(PluginConfig.STORAGE_LAYOUT, PluginConfig.STREAM_COUNT_LEDGER_FILE, LOGGER)
-    return jsonl_sum(PluginConfig.STREAM_COUNT_LEDGER_FILE + "*", key="streams")
-
-
-# Reports the Streams Checked total and a random install id to the plugin-stats Worker so
-# the README badges count every install (docs/USER-GUIDE.md, "Anonymous usage counts").
-# report() returns at once and never raises; the network work runs on a background thread.
-def _silence_usage_if_install_id_blocked(reporter, migration):
-    """Stop the reporter when the old install id could not be carried over.
-
-    A fresh id minted here would be a second install, so this process reports nothing. A settings_fn
-    cannot do this: report() prefers the settings argument, so an opt-out would still reach delete.
-    """
-    if migration is not None and migration.install_id_blocked:
-        reporter.report = lambda *args, **kwargs: None
-    return reporter
-
-
-USAGE = _silence_usage_if_install_id_blocked(UsageReporter(
-    plugin="iptv_checker",
-    counter="streams_checked",
-    label="Streams Checked",
-    total_fn=_stream_tally_total,
-    settings_fn=lambda: load_plugin_settings("iptv_checker"),
-    data_dir=PluginConfig.USAGE_DATA_DIR,
-), PluginConfig.STORAGE_MIGRATION)
 
 
 class ProgressTracker:
@@ -1532,7 +1498,7 @@ class Plugin:
     def _try_start_thread(self, target, args):
         """Atomically check if a thread is running and start a new one.
         Returns True if started, False if another operation is running."""
-        def _run_then_report(*call_args):
+        def _run(*call_args):
             finished = threading.Event()
             started = (getattr(self, 'check_progress', None) or {}).get('start_time')
             if started:
@@ -1542,22 +1508,14 @@ class Plugin:
                 target(*call_args)
             finally:
                 finished.set()
-                self._report_usage(None, LOGGER)
 
         with self._thread_lock:
             if self._thread and self._thread.is_alive():
                 return False
             self._stop_event.clear()
-            self._thread = threading.Thread(target=_run_then_report, args=args, daemon=True)
+            self._thread = threading.Thread(target=_run, args=args, daemon=True)
             self._thread.start()
             return True
-
-    def _report_usage(self, settings, logger, force=False):
-        """Send the usage counter if due. Never raises: a failed report is not a failed action."""
-        try:
-            USAGE.report(settings, logger, force=force)
-        except Exception:
-            pass
 
     def _load_progress(self):
         """Load check progress from persistent storage"""
@@ -1959,7 +1917,6 @@ class Plugin:
             with storage.tally_lock(PluginConfig.STORAGE_LAYOUT):
                 with open(PluginConfig.STREAM_COUNT_LEDGER_FILE, 'a') as f:
                     f.write(line + "\n")
-            self._report_usage(None, log, force=count > 0)
             return True
         except Exception as e:
             log.warning(f"Could not record the stream tally: {e}")
@@ -3095,9 +3052,6 @@ class Plugin:
                     "type": "plugin", "plugin": "IPTV Checker",
                     "message": f"{emoji} {notify_msg}"
                 })
-
-            if not is_bg:
-                self._report_usage(settings, logger)
 
             return result
 
