@@ -2,6 +2,18 @@
 
 Newest first. Versions are calver Major.YY.DDDHHMM (UTC).
 
+## 1.26.3581033 (2026-12-24)
+
+### Removed
+
+- **The plugin no longer sends usage counts.** Earlier versions sent the number of streams checked and a random install id to a server run by the author, and the setting was on by default. The code that sent them and its setting are gone, and the plugin sends no telemetry. The server stopped accepting reports on 2026-12-23, and everything it had stored was deleted. This answers the Plugin Hub audit (Dispatcharr/Plugins#722).
+
+### Fixed
+
+- **Refreshing the Plugins page during a scheduled check no longer starts the same check a second time.** A refresh loads a new copy of the plugin. When the check used a time window, the new copy could resume the check that was still running, so every stream was checked twice at the same time. A new copy now sees that the check is still running and does not resume it.
+- **Later scheduled checks run again after the plugin is reloaded during a check.** A copy of the plugin loaded while a check was running could keep treating that check as running after it had finished. It then queued every later scheduled check and never ran one. It now reads the saved progress again.
+- **Two copies of the plugin loading at the same moment no longer compete to run the scheduler.** The copy that lost could log "gave up after 8 attempts" and remove a record that the other copy still needed. One copy per process now takes part, and the other leaves the records alone.
+
 ## 1.26.3521301 (2026-12-18)
 
 ### Fixed
