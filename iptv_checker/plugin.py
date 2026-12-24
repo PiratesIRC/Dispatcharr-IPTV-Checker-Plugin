@@ -673,7 +673,7 @@ class Plugin:
             return settings
 
     def _init_scheduler(self):
-        """Load saved settings from DB and start the scheduler if configured.
+        """Load saved settings from DB and start the scheduler loop.
 
         Dispatcharr runs ~9 separate Python processes (4 uwsgi workers, celery
         worker/beat, daphne ASGI, supervisors) — each imports this module and
@@ -694,11 +694,14 @@ class Plugin:
                     return
                 from apps.plugins.models import PluginConfig as DBPluginConfig
                 cfg = DBPluginConfig.objects.filter(key=self.key).first()
-                if cfg and cfg.settings:
-                    saved = self._legacy_settings(cfg.settings)
-                    if saved.get("scheduled_times", "").strip():
-                        LOGGER.info("Loading saved settings for scheduler startup")
-                        self._start_background_scheduler(saved)
+                saved = self._legacy_settings(cfg.settings) if cfg and cfg.settings else {}
+                if (saved.get("scheduled_times") or "").strip():
+                    LOGGER.info("Loading saved settings for scheduler startup")
+                # The owner runs the loop even with no schedule saved: the loop is the only reader
+                # of SCHEDULER_RELOAD_FLAG, which is how another worker hands over a schedule saved
+                # later. Without a loop that schedule never ran until a restart (bug-038).
+                self._start_background_scheduler(saved)
+                if saved:
                     # If a window was open when the container went down, resume it now
                     self._maybe_resume_after_restart(saved)
                 _scheduler_initialized = True
@@ -2349,7 +2352,7 @@ class Plugin:
         return True
 
     def _start_background_scheduler(self, settings):
-        """Start the background scheduler thread."""
+        """Start the background scheduler thread. It idles while there is no usable schedule."""
         global _bg_scheduler_thread, _scheduler_pending_run
         
         # Check if pytz is available
@@ -2358,15 +2361,10 @@ class Plugin:
             return
         
         # Get and validate schedule configuration
-        scheduled_times_str = settings.get("scheduled_times", "")
-        if not scheduled_times_str:
-            LOGGER.warning("Scheduler enabled but no scheduled times configured")
-            return
-        
-        scheduled_times = self._parse_scheduled_times(scheduled_times_str)
-        if not scheduled_times:
+        scheduled_times_str = (settings.get("scheduled_times") or "").strip()
+        scheduled_times = self._parse_scheduled_times(scheduled_times_str) if scheduled_times_str else []
+        if scheduled_times_str and not scheduled_times:
             LOGGER.error(f"Invalid scheduled times format: {scheduled_times_str}")
-            return
         
         # Get timezone
         tz_str = self._dispatcharr_timezone()
@@ -2386,7 +2384,8 @@ class Plugin:
             global _scheduler_pending_run
             nonlocal local_tz, tz_str, scheduled_times
 
-            LOGGER.info(f"Scheduler started. Timezone: {tz_str}, Cron expressions: {scheduled_times}")
+            LOGGER.info(f"Scheduler started. Timezone: {tz_str}, Cron expressions: "
+                        f"{scheduled_times if scheduled_times else '(none, waiting for a schedule)'}")
 
             while not _scheduler_stop_event.is_set() and not my_stop.is_set():
                 try:
