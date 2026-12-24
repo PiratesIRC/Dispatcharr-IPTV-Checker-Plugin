@@ -2,7 +2,7 @@
 
 Newest first. Versions are calver Major.YY.DDDHHMM (UTC).
 
-## 1.26.3581033 (2026-12-24)
+## 1.26.3581125 (2026-12-24)
 
 ### Removed
 
@@ -10,6 +10,7 @@ Newest first. Versions are calver Major.YY.DDDHHMM (UTC).
 
 ### Fixed
 
+- **A schedule saved after Dispatcharr has started now runs without a restart.** If no schedule was saved when Dispatcharr started, the plugin did not start its timer. Save Schedule answered "Enabled", but in most cases the check did not run until the next restart. The timer now always runs and picks up a new schedule within about 30 seconds. A saved schedule that the plugin could not read had the same effect, and correcting it now works too.
 - **Refreshing the Plugins page during a scheduled check no longer starts the same check a second time.** A refresh loads a new copy of the plugin. When the check used a time window, the new copy could resume the check that was still running, so every stream was checked twice at the same time. A new copy now sees that the check is still running and does not resume it.
 - **Later scheduled checks run again after the plugin is reloaded during a check.** A copy of the plugin loaded while a check was running could keep treating that check as running after it had finished. It then queued every later scheduled check and never ran one. It now reads the saved progress again.
 - **Two copies of the plugin loading at the same moment no longer compete to run the scheduler.** The copy that lost could log "gave up after 8 attempts" and remove a record that the other copy still needed. One copy per process now takes part, and the other leaves the records alone.
