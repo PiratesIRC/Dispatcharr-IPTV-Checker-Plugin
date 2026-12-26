@@ -589,6 +589,9 @@ class Plugin:
     key = "iptv_checker"
     version = "1.26.3581125"
 
+    # The last settings read successfully from the DB (see _fresh_settings)
+    _last_settings_read = None
+
     # Fields and actions are defined in plugin.json (single source of truth)
     def __init__(self):
         self.results_file = PluginConfig.RESULTS_FILE
@@ -1136,15 +1139,42 @@ class Plugin:
         except Exception as e:
             LOGGER.warning(f"Could not normalize progress.json on startup: {e}")
 
-    def _fresh_settings(self, fallback):
-        """Re-read settings from DB so cron uses latest values."""
+    def _read_saved_settings(self):
+        """Read the saved settings from the DB. Returns (settings, read_ok).
+
+        settings is None when the read failed or nothing is saved.
+        """
         try:
             from apps.plugins.models import PluginConfig as DBPluginConfig
             cfg = DBPluginConfig.objects.filter(key=self.key).first()
-            if cfg and cfg.settings:
-                return self._legacy_settings(cfg.settings)
+            if not (cfg and cfg.settings):
+                return None, True
+            settings = self._legacy_settings(cfg.settings)
         except Exception as e:
-            LOGGER.warning(f"Could not refresh settings from DB; using cached snapshot: {e}")
+            LOGGER.warning(f"Could not read the saved settings: {e}")
+            # Django keeps a broken connection until it is closed, so without this
+            # every later read in this thread would fail as well.
+            try:
+                from django.db import close_old_connections
+                close_old_connections()
+            except Exception as close_error:
+                LOGGER.debug(f"Could not close the database connection: {close_error}")
+            return None, False
+        self._last_settings_read = dict(settings)
+        return settings, True
+
+    def _fresh_settings(self, fallback):
+        """Re-read settings from DB so cron uses latest values.
+
+        When that gives nothing, use the last settings read successfully, and `fallback` only
+        when there are none: the settings the loop started with can be empty, and a check on
+        those runs with every default (all channel groups, no time window).
+        """
+        settings, _read_ok = self._read_saved_settings()
+        if settings is not None:
+            return settings
+        if self._last_settings_read is not None:
+            return dict(self._last_settings_read)
         return fallback
 
     # ---------------- Windowed schedule helpers ----------------
@@ -2375,6 +2405,9 @@ class Plugin:
             tz_str = PluginConfig.DEFAULT_TIMEZONE
             local_tz = pytz.timezone(tz_str)
         
+        # Newer than any earlier read: the caller has just read or saved them.
+        self._last_settings_read = dict(settings) if settings else None
+
         # This thread's own stop event, attached to the thread object below so a
         # later copy of this module (after a plugin reload) can stop it.
         my_stop = threading.Event()
@@ -2383,6 +2416,9 @@ class Plugin:
         def scheduler_loop():
             global _scheduler_pending_run
             nonlocal local_tz, tz_str, scheduled_times
+            # Set when the reload flag is seen, cleared by a successful settings read. The flag is
+            # removed before the read, so a save made during the read leaves a new flag behind.
+            reload_pending = False
 
             LOGGER.info(f"Scheduler started. Timezone: {tz_str}, Cron expressions: "
                         f"{scheduled_times if scheduled_times else '(none, waiting for a schedule)'}")
@@ -2414,7 +2450,13 @@ class Plugin:
                                 os.remove(flag)
                             except OSError:
                                 pass
-                        fresh = self._fresh_settings(settings)
+                        reload_pending = True
+                    if reload_pending:
+                        fresh, read_ok = self._read_saved_settings()
+                        reload_pending = not read_ok
+                    else:
+                        fresh = None
+                    if fresh is not None:
                         new_times_str = (fresh.get("scheduled_times") or "").strip()
                         new_times = self._parse_scheduled_times(new_times_str) if new_times_str else []
                         new_tz_str = self._dispatcharr_timezone()
