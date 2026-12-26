@@ -2,6 +2,13 @@
 
 Newest first. Versions are calver Major.YY.DDDHHMM (UTC).
 
+## 1.26.3601636 (2026-12-26)
+
+### Fixed
+
+- **A saved schedule is no longer lost when the plugin cannot read its settings from the database.** After Save Schedule, the scheduler reads the settings once. If that read failed, the new schedule was dropped and the schedule from when Dispatcharr started came back. The current schedule now stays in place, and the plugin tries again every 30 seconds until the read works.
+- **A scheduled check no longer runs on old settings when that read fails at its start.** It used the settings from when Dispatcharr started. If none were saved then, the check covered every channel group and had no time window. It now uses the last settings the plugin read successfully.
+
 ## 1.26.3581125 (2026-12-24)
 
 ### Removed

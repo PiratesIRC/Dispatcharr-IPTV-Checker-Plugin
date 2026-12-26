@@ -587,7 +587,7 @@ class Plugin:
     
     # Explicitly set the plugin key
     key = "iptv_checker"
-    version = "1.26.3581125"
+    version = "1.26.3601636"
 
     # The last settings read successfully from the DB (see _fresh_settings)
     _last_settings_read = None
