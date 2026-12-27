@@ -2,10 +2,12 @@
 
 Newest first. Versions are calver Major.YY.DDDHHMM (UTC).
 
-## 1.26.3601636 (2026-12-26)
+## 1.26.3611651 (2026-12-27)
 
 ### Fixed
 
+- **The plugin now works when Dispatcharr runs its web and Celery parts in separate containers.** The two containers took the schedule from each other and ran the same check several times at once, so streams were checked more than once and the provider got extra connections. Scheduled checks now run only in the Celery container. After an update or a restart, the web container leaves a running check alone. Installs that run everything in one container behave as before.
+- **"Permission denied" errors for files such as `pending_resume.json` are gone on those installs (#21).** The Celery container runs as root there, and the web container could not read the files it wrote. Each file now belongs to the user that owns the plugin's data folder. Files left behind by earlier versions are corrected when the plugin loads in the Celery container.
 - **A saved schedule is no longer lost when the plugin cannot read its settings from the database.** After Save Schedule, the scheduler reads the settings once. If that read failed, the new schedule was dropped and the schedule from when Dispatcharr started came back. The current schedule now stays in place, and the plugin tries again every 30 seconds until the read works.
 - **A scheduled check no longer runs on old settings when that read fails at its start.** It used the settings from when Dispatcharr started. If none were saved then, the check covered every channel group and had no time window. It now uses the last settings the plugin read successfully.
 
