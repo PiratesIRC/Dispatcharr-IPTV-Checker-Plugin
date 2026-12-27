@@ -74,7 +74,7 @@ def _status_on_disk(plugin):
     (" Modular ", UWSGI, "web"),
     ("modular", CELERY, "celery"),
     ("modular", "/bin/sh -c nice -n 5 celery -A dispatcharr beat", "celery"),
-    ("modular", "/home/celery/venv/bin/uwsgi --ini /app/uwsgi.ini", "web"),
+    ("modular", "/srv/celery/venv/bin/uwsgi --ini /app/uwsgi.ini", "web"),
     ("modular", "", ""),
     ("aio", UWSGI, ""),
     ("dev", CELERY, ""),

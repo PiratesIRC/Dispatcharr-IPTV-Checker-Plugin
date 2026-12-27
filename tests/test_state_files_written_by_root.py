@@ -108,16 +108,6 @@ def test_files_left_root_owned_by_an_earlier_version_are_given_at_start(pmod, ha
     assert _owner(handed, path) == WORKER
 
 
-def test_every_file_in_the_private_data_folder_is_given(plugin, pmod, handed, monkeypatch, tmp_path):
-    """The storage module writes its own records there, such as migrated.json."""
-    folder = tmp_path / "private"
-    record = _state_file(str(folder / "migrated.json"))
-    layout = pmod.types.SimpleNamespace(legacy=False, data_dir=str(folder))
-    monkeypatch.setattr(pmod.PluginConfig, "STORAGE_LAYOUT", layout)
-    plugin._hand_state_files_to_worker()
-    assert _owner(handed, record) == WORKER
-
-
 def test_a_file_of_another_plugin_is_left_alone(plugin, pmod, handed):
     path = _state_file(pmod.PluginConfig.PENDING_RESUME_FILE)
     other = _state_file(os.path.join(os.path.dirname(path), "another_plugin.json"))
@@ -196,3 +186,70 @@ def test_real_root_does_not_hand_over_a_file_that_a_link_points_to(plugin, worke
     plugin._hand_file_to_worker(plugin.pending_resume_file)
     assert os.stat(soft).st_uid == 0
     assert os.stat(hard).st_uid == 0
+
+
+@pytest.fixture
+def private_folder(pmod, worker_dir, monkeypatch):
+    """worker_dir as the plugin's resolved data folder."""
+    layout = pmod.types.SimpleNamespace(legacy=False, data_dir=str(worker_dir))
+    monkeypatch.setattr(pmod.PluginConfig, "STORAGE_LAYOUT", layout)
+    monkeypatch.setattr(pmod.PluginConfig, "LEGACY_PATHS", {})
+    monkeypatch.setattr(pmod.Plugin, "_plugin_owner_ids", staticmethod(lambda: WORKER))
+    return worker_dir
+
+
+@real_root
+def test_every_file_in_the_private_data_folder_is_given(plugin, private_folder):
+    """The storage module writes its own records there, such as migrated.json."""
+    record = _state_file(str(private_folder / "migrated.json"))
+    plugin._hand_state_files_to_worker()
+    assert os.stat(record).st_uid == WORKER[0]
+
+
+@real_root
+def test_a_data_folder_made_by_root_is_given_with_its_files(plugin, private_folder):
+    os.chown(private_folder, 0, 0)
+    record = _state_file(str(private_folder / "migrated.json"))
+    plugin._hand_state_files_to_worker()
+    assert os.stat(private_folder).st_uid == WORKER[0]
+    assert os.stat(record).st_uid == WORKER[0]
+
+
+@real_root
+def test_a_data_folder_that_is_a_link_is_not_listed(plugin, pmod, private_folder, tmp_path, monkeypatch):
+    system = tmp_path / "system"
+    record = _state_file(str(system / "shadow"))
+    link = tmp_path / "link"
+    os.symlink(system, link)
+    monkeypatch.setattr(pmod.PluginConfig, "STORAGE_LAYOUT",
+                        pmod.types.SimpleNamespace(legacy=False, data_dir=str(link)))
+    plugin._hand_state_files_to_worker()
+    assert os.stat(record).st_uid == 0
+    assert os.stat(system).st_uid == 0
+
+
+@real_root
+def test_a_link_in_place_of_the_reload_flag_is_replaced_not_followed(
+        plugin, pmod, private_folder, tmp_path, monkeypatch):
+    target = tmp_path / "target"
+    target.write_text("root only")
+    flag = str(private_folder / "flag")
+    monkeypatch.setattr(pmod.PluginConfig, "SCHEDULER_RELOAD_FLAG", flag)
+    os.symlink(target, flag)
+    plugin._request_scheduler_reload()
+    assert target.read_text() == "root only"
+    assert os.stat(target).st_uid == 0
+    assert os.path.exists(flag) and not os.path.islink(flag)
+
+
+@real_root
+def test_a_link_in_place_of_the_replacement_record_is_not_followed(
+        plugin, pmod, private_folder, tmp_path):
+    target = tmp_path / "target"
+    target.write_text("root only")
+    lock = _state_file(str(private_folder / "sched.pid"), "not a pid")
+    os.symlink(target, f"{lock}.new.{os.getpid()}")
+    assert plugin._elect_scheduler_lock_at(lock) is True
+    assert target.read_text() == "root only"
+    assert os.stat(target).st_uid == 0
+    assert not os.path.islink(lock)

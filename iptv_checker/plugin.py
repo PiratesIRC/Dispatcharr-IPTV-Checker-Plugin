@@ -24,6 +24,7 @@ import urllib.error
 import urllib.parse
 from datetime import datetime, timedelta
 import collections
+import contextlib
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -823,7 +824,10 @@ class Plugin:
                 # Same 0o600 as the two os.open sites above: the builtin open()
                 # would take the process umask instead, so the reclaim path would
                 # install a world-readable lock over the restricted one it replaced.
-                nfd = os.open(new_path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+                # O_EXCL does not follow a link left under this name.
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(new_path)
+                nfd = os.open(new_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
                 with os.fdopen(nfd, 'w') as f:
                     self._hand_fd_to_worker(nfd, os.path.dirname(lock_path))
                     f.write(self._scheduler_record_text(my_pid, my_token))
@@ -1110,10 +1114,15 @@ class Plugin:
         for flag in _state_paths("SCHEDULER_RELOAD_FLAG"):
             try:
                 # Owner-only, as every state file this plugin creates (see _save_json_file).
-                fd = os.open(flag, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+                # A new file, because O_EXCL does not follow a link left under this name.
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(flag)
+                fd = os.open(flag, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
                 with os.fdopen(fd, 'w') as f:
                     self._hand_fd_to_worker(fd, os.path.dirname(flag))
                     f.write(str(time.time()))
+            except FileExistsError:
+                pass  # another process has just asked for the same reload
             except OSError as e:
                 LOGGER.warning(f"Could not write scheduler reload flag: {e}")
 
@@ -2391,7 +2400,7 @@ class Plugin:
     def _folder_owner_ids(folder):
         """(uid, gid) of folder, or None when it belongs to root or cannot be read."""
         try:
-            st = os.stat(folder or ".")
+            st = os.stat("." if folder == "" else folder)
         except OSError:
             return None
         return None if st.st_uid == 0 else (st.st_uid, st.st_gid)
@@ -2422,20 +2431,22 @@ class Plugin:
                                f"to read this plugin's files in {folder}.")
 
     @staticmethod
-    def _hand_file_to_worker(path):
+    def _hand_file_to_worker(path, dir_fd=None):
         """_hand_fd_to_worker for a root-owned file that already exists.
 
         The file is opened without following a link, and one with a second name is left alone, so
         the worker user cannot use a link here to be given some other file of root's.
         """
         try:
-            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+                         dir_fd=dir_fd)
         except OSError:
             return
         try:
             st = os.fstat(fd)
             if stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and Plugin._is_root_owned(st):
-                Plugin._hand_fd_to_worker(fd, os.path.dirname(path))
+                # os.stat reads a descriptor too, so the owner comes from the folder that was opened.
+                Plugin._hand_fd_to_worker(fd, os.path.dirname(path) if dir_fd is None else dir_fd)
         except OSError:
             pass
         finally:
@@ -2456,15 +2467,24 @@ class Plugin:
             paths.update(_state_paths(name))
         layout = PluginConfig.STORAGE_LAYOUT
         data_dir = None if getattr(layout, "legacy", True) else getattr(layout, "data_dir", None)
-        if data_dir:
-            # The folder is private to this plugin, so everything in it is this plugin's.
-            Plugin._hand_claim_dir_to_plugin_owner(data_dir)
-            try:
-                paths.update(os.path.join(data_dir, name) for name in os.listdir(data_dir))
-            except OSError:
-                pass
         for path in paths:
             Plugin._hand_file_to_worker(path)
+        if data_dir:
+            # The folder is private to this plugin, so everything in it is this plugin's. It is held
+            # open and not followed through a link, so the files are the ones in this folder.
+            try:
+                folder = os.open(data_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            except (OSError, AttributeError):  # Windows has neither flag
+                return
+            try:
+                if Plugin._is_root_owned(os.fstat(folder)):
+                    Plugin._hand_fd_to_worker(folder, data_dir)
+                for name in os.listdir(folder):
+                    Plugin._hand_file_to_worker(name, dir_fd=folder)
+            except OSError:
+                pass
+            finally:
+                os.close(folder)
 
     @staticmethod
     def _hand_claim_dir_to_plugin_owner(claim_dir=None):
