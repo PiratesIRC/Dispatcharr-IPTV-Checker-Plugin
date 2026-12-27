@@ -581,6 +581,9 @@ LEFTOVER_TEMP_AGE_SECONDS = 600
 # Set once the directory check in run() has failed and been logged for this process.
 _DATA_DIR_CHECK_WARNED = False
 
+# Set once a refused change of file owner has been logged for this process.
+_OWNER_CHANGE_WARNED = False
+
 
 class Plugin:
     """Dispatcharr IPTV Checker Plugin"""
@@ -594,6 +597,7 @@ class Plugin:
 
     # Fields and actions are defined in plugin.json (single source of truth)
     def __init__(self):
+        self._hand_state_files_to_worker()
         self.results_file = PluginConfig.RESULTS_FILE
         self._window_carry_rows = None
         self.loaded_channels_file = PluginConfig.LOADED_CHANNELS_FILE
@@ -731,15 +735,29 @@ class Plugin:
         return holder_pid, holder_token, True
 
     @staticmethod
-    def _write_lock_fd(fd, my_pid, my_token):
-        """Write `pid\n{token}` through a buffered stream, then close fd.
+    def _scheduler_record_role(lock_path):
+        """The role on line 3 of a scheduler record, or '' (see _container_role)."""
+        try:
+            with open(lock_path, 'r') as f:
+                raw = f.read().splitlines()
+        except OSError:
+            return ''
+        return raw[2].strip() if len(raw) > 2 else ''
+
+    def _scheduler_record_text(self, my_pid, my_token):
+        """pid, boot token and, when Celery has its own container, the role: one per line."""
+        role = self._container_role()
+        return f"{my_pid}\n{my_token}" + (f"\n{role}" if role else "")
+
+    def _write_lock_fd(self, fd, my_pid, my_token):
+        """Write the scheduler record through a buffered stream, then close fd.
 
         os.fdopen's write loops until every byte is flushed, avoiding the
         short-write hazard of a bare os.write — a truncated body would drop the
         token line and silently degrade the lock to legacy single-line form.
         """
         with os.fdopen(fd, 'w') as f:
-            f.write(f"{my_pid}\n{my_token}")
+            f.write(self._scheduler_record_text(my_pid, my_token))
             f.flush()
             os.fsync(f.fileno())
 
@@ -789,6 +807,7 @@ class Plugin:
         except OSError:
             return ('retry', 0)
         try:
+            self._hand_fd_to_worker(gfd, os.path.dirname(lock_path))
             self._write_lock_fd(gfd, my_pid, my_token)
             # Exclusive section: no other reclaimer is here, and a still-present
             # stale lock blocks any top-level creator, so the lock can't change
@@ -806,7 +825,8 @@ class Plugin:
                 # install a world-readable lock over the restricted one it replaced.
                 nfd = os.open(new_path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
                 with os.fdopen(nfd, 'w') as f:
-                    f.write(f"{my_pid}\n{my_token}")
+                    self._hand_fd_to_worker(nfd, os.path.dirname(lock_path))
+                    f.write(self._scheduler_record_text(my_pid, my_token))
                     f.flush()
                     os.fsync(f.fileno())
                 os.replace(new_path, lock_path)
@@ -882,6 +902,31 @@ class Plugin:
         except OSError:
             return ""
 
+    def _container_role(self):
+        """'web' or 'celery' when Dispatcharr runs those in separate containers, else ''.
+
+        Such an install sets DISPATCHARR_ENV=modular. Both containers run at the same time on one
+        /data, so a record with another boot token is not proof of a container that has ended.
+        '' keeps the rules of a single container, also when the command line cannot be read.
+        """
+        if os.environ.get("DISPATCHARR_ENV", "").strip().lower() != "modular":
+            return ""
+        cmdline = self._read_own_cmdline()
+        if not cmdline:
+            return ""
+        names = (token.rsplit("/", 1)[-1] for token in cmdline.lower().split())
+        return "celery" if "celery" in names else "web"
+
+    def _celery_owns_the_schedule(self):
+        """True in a web process once a Celery process has recorded that it owns the schedule.
+
+        Before that, a web process is elected as usual, so an update leaves no time without a
+        scheduler: a Celery process still on an earlier release writes no role.
+        """
+        return self._container_role() == "web" and any(
+            self._scheduler_record_role(path) == "celery"
+            for path in _state_paths("SCHEDULER_LOCK_FILE"))
+
     def _is_ineligible_scheduler_host(self):
         """True iff this process must be excluded from scheduler election (#25)."""
         return self._cmdline_is_ineligible_scheduler_host(self._read_own_cmdline())
@@ -902,7 +947,8 @@ class Plugin:
         A lock left behind by a previous container (boot-token mismatch) or held
         by a dead PID is reclaimed by _reclaim_scheduler_lock, which serializes
         reclaimers under an exclusive guard so they can't both install
-        themselves. The file is still 2 lines — `pid\n{boot_token}` — so
+        themselves. The file is 2 lines — `pid\n{boot_token}` — plus the role
+        (see _container_role) when Celery has its own container, so
         _owns_scheduler_lock and the triage tooling are unchanged. The lock is
         "released" only by the next startup reclaiming it; Dispatcharr's
         processes are long-lived so there's no mid-lifetime failover. Requires
@@ -916,6 +962,10 @@ class Plugin:
         if self._is_ineligible_scheduler_host():
             LOGGER.info(f"Process {os.getpid()} is the daphne/ASGI server (not a uwsgi "
                         "worker); not eligible to host the scheduler.")
+            return False
+
+        if self._celery_owns_the_schedule():
+            LOGGER.info(f"The Celery container runs the scheduler; web process {os.getpid()} stands aside.")
             return False
 
         # Two copies of this module can reach this point at the same moment in one process. The
@@ -1004,6 +1054,7 @@ class Plugin:
                     return False
                 continue  # 'retry' — guard contended; re-race the create
             else:
+                self._hand_fd_to_worker(fd, os.path.dirname(lock_path))
                 self._write_lock_fd(fd, my_pid, my_token)
                 LOGGER.info(f"Scheduler lock acquired by PID {my_pid}.")
                 return True
@@ -1020,11 +1071,18 @@ class Plugin:
         that needs to reconfigure the scheduler should write SCHEDULER_RELOAD_FLAG
         instead, which the owner's scheduler_loop polls each iteration.
         """
-        try:
-            with open(PluginConfig.SCHEDULER_LOCK_FILE, 'r') as f:
-                return int((f.readline().strip() or '0')) == os.getpid()
-        except (OSError, ValueError):
-            return False
+        holder_pid, holder_token, readable = self._read_scheduler_lock(PluginConfig.SCHEDULER_LOCK_FILE)
+        return bool(readable and self._is_this_process(holder_pid, holder_token))
+
+    @staticmethod
+    def _is_this_process(pid, token):
+        """True when a record's PID and boot token name this process.
+
+        Two containers can each have a process with the same PID. An unknown token proves nothing,
+        so then the PID decides, as in a record without a token.
+        """
+        mine = _container_boot_token()
+        return pid == os.getpid() and not (mine and token and token != mine)
 
     def _scheduler_lock_taken_over(self):
         """True iff the election lock now names a DIFFERENT readable PID than this
@@ -1039,8 +1097,8 @@ class Plugin:
         # Either record naming another process supersedes this loop: while the rollout keeps the
         # old record, a worker on the previous release may own that one.
         for lock_path in _state_paths("SCHEDULER_LOCK_FILE"):
-            holder_pid, _token, readable = self._read_scheduler_lock(lock_path)
-            if readable and holder_pid and holder_pid != os.getpid():
+            holder_pid, holder_token, readable = self._read_scheduler_lock(lock_path)
+            if readable and holder_pid and not self._is_this_process(holder_pid, holder_token):
                 return True
         return False
 
@@ -1054,6 +1112,7 @@ class Plugin:
                 # Owner-only, as every state file this plugin creates (see _save_json_file).
                 fd = os.open(flag, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
                 with os.fdopen(fd, 'w') as f:
+                    self._hand_fd_to_worker(fd, os.path.dirname(flag))
                     f.write(str(time.time()))
             except OSError as e:
                 LOGGER.warning(f"Could not write scheduler reload flag: {e}")
@@ -1077,7 +1136,9 @@ class Plugin:
 
         HOW THE TWO ARE TOLD APART. The container boot token, the same signal
         the scheduler election lock uses: a file stamped by a PREVIOUS container
-        cannot belong to a running check, so it is debris whatever it says.
+        cannot belong to a running check, so it is debris whatever it says. When
+        Celery has its own container, a record of the other container is judged by
+        its age instead (_writer_has_another_role).
         Within one container life the mtime is used instead, because a live
         check rewrites this file continuously; silence longer than
         PROGRESS_STALE_AFTER_SECONDS means no live writer. A file with NO token
@@ -1105,7 +1166,8 @@ class Plugin:
 
             token = data.get('boot_token')
             same_container = bool(token) and token == _container_boot_token()
-            if same_container:
+            other_container = bool(token) and not same_container and self._writer_has_another_role(data)
+            if same_container or other_container:
                 try:
                     quiet_for = time.time() - os.path.getmtime(path)
                 except OSError:
@@ -1115,7 +1177,8 @@ class Plugin:
                     LOGGER.debug(
                         f"{LOG_PREFIX} progress.json says running "
                         f"({data.get('current', 0)}/{data.get('total', 0)}) and was written "
-                        f"{int(quiet_for)}s ago by this container; leaving a live check alone."
+                        f"{int(quiet_for)}s ago by {'this' if same_container else 'the other'} "
+                        "container; leaving a live check alone."
                     )
                     return
                 reason = ("the process running the check has ended" if gone else
@@ -1579,6 +1642,10 @@ class Plugin:
             self.check_progress['boot_token'] = _container_boot_token()
             self.check_progress['worker_pid'] = os.getpid()
             self.check_progress['worker_start'] = _process_start_ticks(os.getpid())
+            self.check_progress.pop('role', None)
+            role = self._container_role()
+            if role:
+                self.check_progress['role'] = role
         except Exception:
             pass
         self._save_progress_file(self.check_progress)
@@ -1612,6 +1679,28 @@ class Plugin:
         start = data.get('worker_start')
         return bool(token and start and data.get('boot_token') == token
                     and _process_start_ticks(data.get('worker_pid')) == start)
+
+    def _writer_has_another_role(self, data):
+        """True when the other container of a two-container install wrote this progress record.
+
+        That container has its own boot token, so the token does not show whether it still runs.
+        A record without a role comes from an earlier release; a web process must allow for a
+        Celery process still on that release.
+        """
+        mine = self._container_role()
+        return bool(mine) and (data.get('role') or 'celery') != mine
+
+    def _check_runs_elsewhere(self, data):
+        """True when another process is running the check in this progress record, as far as known.
+
+        A process in this container is looked up. The other container's processes cannot be, so
+        there a record counts while it is still being written.
+        """
+        if self._progress_writer_is_alive(data):
+            return True
+        token = data.get('boot_token')
+        return bool(data.get('status') == 'running' and token and token != _container_boot_token()
+                    and self._writer_has_another_role(data) and not self._progress_file_is_stale())
 
     def _progress_writer_is_gone(self, data):
         """True only when the process that wrote this progress record is proven to have ended.
@@ -1857,6 +1946,7 @@ class Plugin:
             directory = os.path.dirname(filepath) or "."
             fd, tmp_path = tempfile.mkstemp(
                 prefix="." + os.path.basename(filepath) + ".", suffix=".tmp", dir=directory)
+            self._hand_fd_to_worker(fd, directory)
             f = os.fdopen(fd, 'w')
             fd = None  # the file object owns the descriptor from here on
             with f:
@@ -1950,6 +2040,8 @@ class Plugin:
             with storage.tally_lock(PluginConfig.STORAGE_LAYOUT):
                 with open(PluginConfig.STREAM_COUNT_LEDGER_FILE, 'a') as f:
                     f.write(line + "\n")
+            # The tally, its lock and its offsets are not written by _save_json_file.
+            self._hand_state_files_to_worker()
             return True
         except Exception as e:
             log.warning(f"Could not record the stream tally: {e}")
@@ -2288,6 +2380,91 @@ class Plugin:
         if st.st_uid == 0:
             return None
         return st.st_uid, st.st_gid
+
+    # ---------------- State files written by a root process ----------------
+    # Dispatcharr can run Celery in its own container, where the worker is root and the web process
+    # is not. State files are owner-only, so the web process could not read one that root wrote
+    # (issue #21). Root gives each file to the user the state folder belongs to. The mode stays
+    # 0o600: the files must not become readable by every user.
+
+    @staticmethod
+    def _folder_owner_ids(folder):
+        """(uid, gid) of folder, or None when it belongs to root or cannot be read."""
+        try:
+            st = os.stat(folder or ".")
+        except OSError:
+            return None
+        return None if st.st_uid == 0 else (st.st_uid, st.st_gid)
+
+    @staticmethod
+    def _is_root_owned(st):
+        return st.st_uid == 0
+
+    @staticmethod
+    def _hand_fd_to_worker(fd, folder):
+        """When this process is root, give the open file to the user that folder belongs to.
+
+        Never raises: a save that keeps its owner is better than no save.
+        """
+        global _OWNER_CHANGE_WARNED
+        if not hasattr(os, "geteuid") or os.geteuid() != 0:
+            return
+        owner = Plugin._folder_owner_ids(folder) or Plugin._plugin_owner_ids()
+        if owner is None:
+            return
+        try:
+            os.fchown(fd, owner[0], owner[1])
+        except OSError as e:
+            if not _OWNER_CHANGE_WARNED:
+                _OWNER_CHANGE_WARNED = True
+                LOGGER.warning(f"{LOG_PREFIX} Could not change the owner of a file written as root "
+                               f"({type(e).__name__}). Other Dispatcharr processes may not be able "
+                               f"to read this plugin's files in {folder}.")
+
+    @staticmethod
+    def _hand_file_to_worker(path):
+        """_hand_fd_to_worker for a root-owned file that already exists.
+
+        The file is opened without following a link, and one with a second name is left alone, so
+        the worker user cannot use a link here to be given some other file of root's.
+        """
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        except OSError:
+            return
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and Plugin._is_root_owned(st):
+                Plugin._hand_fd_to_worker(fd, os.path.dirname(path))
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _hand_state_files_to_worker():
+        """Give this plugin's root-owned state files to the worker user. Does nothing unless root.
+
+        Runs at start, for files an earlier version left behind, and after the tally is written.
+        """
+        if not hasattr(os, "geteuid") or os.geteuid() != 0:
+            return
+        paths = set()
+        for name in ("RESULTS_FILE", "LOADED_CHANNELS_FILE", "PENDING_RESUME_FILE",
+                     "CHANNEL_STATE_FILE", "STREAM_COUNT_LEDGER_FILE", "PROGRESS_FILE",
+                     "SCHEDULER_LOCK_FILE", "SCHEDULER_RELOAD_FLAG"):
+            paths.update(_state_paths(name))
+        layout = PluginConfig.STORAGE_LAYOUT
+        data_dir = None if getattr(layout, "legacy", True) else getattr(layout, "data_dir", None)
+        if data_dir:
+            # The folder is private to this plugin, so everything in it is this plugin's.
+            Plugin._hand_claim_dir_to_plugin_owner(data_dir)
+            try:
+                paths.update(os.path.join(data_dir, name) for name in os.listdir(data_dir))
+            except OSError:
+                pass
+        for path in paths:
+            Plugin._hand_file_to_worker(path)
 
     @staticmethod
     def _hand_claim_dir_to_plugin_owner(claim_dir=None):
@@ -3287,7 +3464,7 @@ class Plugin:
             # it has and writes idle itself.
             self._save_json_file(self._cancel_request_file(),
                                  {"start_time": self.check_progress.get('start_time')})
-            if self._progress_writer_is_alive(self.check_progress):
+            if self._check_runs_elsewhere(self.check_progress):
                 logger.info("Cancel requested for the stream check in another process.")
                 return {"status": "ok", "message": (
                     "Cancel requested. Streams being checked now finish first. "
@@ -3779,7 +3956,7 @@ class Plugin:
         scheduled = bool((context or {}).get('scheduled'))
         if not scheduled:
             running = self._load_progress()
-            if running.get('status') == 'running' and self._progress_writer_is_alive(running):
+            if running.get('status') == 'running' and self._check_runs_elsewhere(running):
                 return {"status": "ok", "message": "A stream check is already running. Use View Status to monitor."}
 
         # Set status to running before starting thread
@@ -5467,9 +5644,15 @@ class Plugin:
             # _bg_scheduler_thread reported "Not running" in every other worker even
             # when the scheduler was healthy (GitHub #25). Consult the cross-process
             # election lock file: a live holder PID means it's running somewhere.
+            in_celery_container = False
             if _bg_scheduler_thread is not None and _bg_scheduler_thread.is_alive():
                 thread_status = "✅ Running"
                 scheduler_running = True
+            elif self._celery_owns_the_schedule():
+                holder_pid = self._read_scheduler_lock(PluginConfig.SCHEDULER_LOCK_FILE)[0]
+                thread_status = f"Runs in the Celery container (PID {holder_pid})"
+                scheduler_running = True
+                in_celery_container = True
             else:
                 holder_pid = 0
                 other_owner_alive = False
@@ -5520,6 +5703,8 @@ class Plugin:
                 hint = "⚠️ pytz not available"
             elif not scheduler_running:
                 hint = "⚠️ Click 📅 Save Schedule to start the scheduler"
+            elif in_celery_container:
+                hint = "Its log shows whether it is running"
             else:
                 hint = "✅ Scheduler healthy"
 

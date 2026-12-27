@@ -142,6 +142,7 @@ def test_lock_taken_over_yields_when_other_pid_owns(plugin, pmod, monkeypatch, t
     lock_file = str(tmp_path / "sched.pid")
     monkeypatch.setattr(pmod.PluginConfig, "SCHEDULER_LOCK_FILE", lock_file)
     monkeypatch.setattr(pmod.os, "getpid", lambda: 243)
+    monkeypatch.setattr(pmod, "_container_boot_token", lambda: "boot:1")
 
     with open(lock_file, "w") as f:
         f.write("256\nboot:1")  # the real owner is a different PID
